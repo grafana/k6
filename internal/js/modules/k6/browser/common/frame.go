@@ -1623,6 +1623,9 @@ type ListSelectorsEntry struct {
 	Role string `json:"role"`
 	// Name is the element's accessible name, or "" if it has none.
 	Name string `json:"name"`
+	// Text is the element's visible text, cut to 200 characters, when it has
+	// no name.
+	Text string `json:"text,omitempty"`
 	// Checked is true, false or "mixed" for checkable elements, and nil for
 	// others.
 	Checked any `json:"checked,omitempty"`

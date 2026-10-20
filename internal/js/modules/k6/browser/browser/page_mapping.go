@@ -1358,6 +1358,7 @@ func listSelectorsEntriesToSobek(rt *sobek.Runtime, entries []common.ListSelecto
 			{"kind", e.Kind},
 			{"role", e.Role},
 			{"name", e.Name},
+			{"text", omitEmpty(e.Text)},
 			{"checked", e.Checked},
 			{"locator", e.Locator},
 			{"selector", e.Selector},
@@ -1373,4 +1374,12 @@ func listSelectorsEntriesToSobek(rt *sobek.Runtime, entries []common.ListSelecto
 		values[i] = obj
 	}
 	return rt.NewArray(values...), nil
+}
+
+// omitEmpty returns nil for an empty optional field, so that it's left out.
+func omitEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
