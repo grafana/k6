@@ -1629,6 +1629,8 @@ type ListSelectorsEntry struct {
 	// Checked is true, false or "mixed" for checkable elements, and nil for
 	// others.
 	Checked any `json:"checked,omitempty"`
+	// Placeholder is the element's placeholder, when it has one.
+	Placeholder string `json:"placeholder,omitempty"`
 	// Locator is the locator code, starting from the page.
 	Locator string `json:"locator"`
 	// Selector matches only this element.

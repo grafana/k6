@@ -1360,6 +1360,7 @@ func listSelectorsEntriesToSobek(rt *sobek.Runtime, entries []common.ListSelecto
 			{"name", e.Name},
 			{"text", omitEmpty(e.Text)},
 			{"checked", e.Checked},
+			{"placeholder", omitEmpty(e.Placeholder)},
 			{"locator", e.Locator},
 			{"selector", e.Selector},
 		}

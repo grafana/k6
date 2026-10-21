@@ -60,6 +60,7 @@ func TestPageListSelectors(t *testing.T) {
 		Name        string   `json:"name"`
 		Text        string   `json:"text"`
 		Checked     any      `json:"checked"`
+		Placeholder string   `json:"placeholder"`
 		Locator     string   `json:"locator"`
 		Selector    string   `json:"selector"`
 		Keys        []string `json:"keys"`
@@ -88,6 +89,9 @@ func TestPageListSelectors(t *testing.T) {
 			}
 			if e.Checked != nil {
 				keys = append(keys, "checked")
+			}
+			if e.Placeholder != "" {
+				keys = append(keys, "placeholder")
 			}
 			keys = append(keys, "locator", "selector")
 			assert.Equal(t, keys, e.Keys, "fields of %s", e.Selector)
@@ -131,6 +135,10 @@ func TestPageListSelectors(t *testing.T) {
 	assert.Empty(t, signIn.Text, "an entry with a name has no text")
 	assert.Equal(t, "page.getByRole('link', { name: 'Help' })", byCheck["help"].Locator)
 	assert.Equal(t, "page.getByRole('textbox', { name: 'Email' })", byCheck["email"].Locator)
+	// A placeholder hints at the value or its format, beyond what the name says.
+	assert.Equal(t, "name@example.com", byCheck["email"].Placeholder)
+	assert.Equal(t, "Search", byCheck["search"].Placeholder)
+	assert.Empty(t, byCheck["sign-in"].Placeholder)
 	assert.Equal(t, "page.getByRole('heading', { name: 'Pizza shop' })", byCheck["heading"].Locator)
 	assert.Equal(t, "page.getByTestId('cart-total')", byCheck["cart-total"].Locator)
 
