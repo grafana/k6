@@ -1617,7 +1617,7 @@ func (f *Frame) ID() string {
 
 // ListSelectorsEntry is an element that ListSelectors lists.
 type ListSelectorsEntry struct {
-	// Kind is "interactive" or "content".
+	// Kind is "interactive", "content" or "text".
 	Kind string `json:"kind"`
 	// Role is the element's ARIA role, or "" if it has none.
 	Role string `json:"role"`
@@ -1639,8 +1639,9 @@ type ListSelectorsEntry struct {
 
 // ListSelectors returns an entry for each element in the frame and its visible
 // child frames, of the given kind: "interactive" (the default when kind is
-// empty), "content" or "all". Each entry has a selector that matches only that
-// element, and the equivalent locator code, both starting from the page.
+// empty), "content", "text" or "all" (interactive and content). Each entry has
+// a selector that matches only that element, and the equivalent locator code,
+// both starting from the page.
 func (f *Frame) ListSelectors(kind string) ([]ListSelectorsEntry, error) {
 	f.log.Debugf("Frame:ListSelectors", "fid:%s furl:%q kind:%q", f.ID(), f.URL(), kind)
 
@@ -1669,10 +1670,10 @@ func normalizeListSelectorsKind(kind string) (string, error) {
 	switch kind {
 	case "":
 		return "interactive", nil
-	case "interactive", "content", "all":
+	case "interactive", "content", "text", "all":
 		return kind, nil
 	}
-	return "", fmt.Errorf("kind must be one of interactive, content or all, got %q", kind)
+	return "", fmt.Errorf("kind must be one of interactive, content, text or all, got %q", kind)
 }
 
 // listedItem is an item of the injected script's listing: an entry, or a
