@@ -1741,6 +1741,19 @@ func navigatedAway(err error) bool {
 // frame have changed for a while, or until deadline, so that a listing doesn't
 // catch the page in the middle of an update.
 func waitForStable(root *ElementHandle, frame *Frame, deadline time.Time) error {
+	// Stop watching the DOM afterwards. If the document has gone, so has its
+	// observer.
+	defer func() {
+		_, err := root.evalWithScript(
+			root.ctx,
+			evalOptions{forceCallable: true, returnByValue: true},
+			`(node, injected) => injected.stopDomChanges(node)`,
+		)
+		if err != nil {
+			root.logger.Debugf("waitForStable", "stopping watching the DOM: %v", err)
+		}
+	}()
+
 	var last any
 	since := time.Now()
 	for time.Now().Before(deadline) {

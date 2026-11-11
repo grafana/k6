@@ -3349,16 +3349,27 @@ class InjectedScript {
   }
 
   // domChanges returns how many times the DOM under node has changed since the
-  // first call for that node. Of attribute changes, only ARIA ones count.
+  // first call for that node, until stopDomChanges. Of attribute changes, only
+  // ARIA ones count.
   domChanges(node) {
     let changes = this._domChanges.get(node);
     if (!changes) {
       changes = { count: 0 };
-      new MutationObserver((records) => { changes.count += records.length; })
-        .observe(node, { childList: true, characterData: true, subtree: true, attributeFilter: kStableAriaAttributes });
+      changes.observer = new MutationObserver((records) => { changes.count += records.length; });
+      changes.observer.observe(node, { childList: true, characterData: true, subtree: true, attributeFilter: kStableAriaAttributes });
       this._domChanges.set(node, changes);
     }
     return changes.count;
+  }
+
+  // stopDomChanges stops counting the DOM changes under node, and lets go of
+  // node.
+  stopDomChanges(node) {
+    const changes = this._domChanges.get(node);
+    if (!changes)
+      return;
+    changes.observer.disconnect();
+    this._domChanges.delete(node);
   }
 
   // listSelectors returns an entry for each element under root of the given

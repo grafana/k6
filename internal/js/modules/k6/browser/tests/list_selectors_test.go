@@ -553,3 +553,50 @@ func TestListSelectorsWaitForStable(t *testing.T) {
 	assert.Equal(t, []string{"Tile, revealed"}, result.Revealed, "waits while an ARIA name keeps changing")
 	assert.Less(t, result.RevealMs, 3000, "style changes don't keep the page busy")
 }
+
+// waitForStable watches the DOM only while it waits, so that listing a
+// container again and again doesn't pile up observers and keep detached
+// containers alive.
+func TestListSelectorsWaitForStableStopsWatching(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+
+	got := tb.vu.RunPromise(t, `
+		const page = await browser.newPage();
+		await page.setContent('<div id="list"><button>Add</button></div>');
+		await page.evaluate(() => {
+			window.observing = 0;
+			const Native = window.MutationObserver;
+			window.MutationObserver = class extends Native {
+				observe(...args) {
+					window.observing++;
+					return super.observe(...args);
+				}
+				disconnect() {
+					window.observing--;
+					return super.disconnect();
+				}
+			};
+		});
+		const result = { names: [] };
+		for (let i = 0; i < 3; i++) {
+			result.names.push(...(await page.listSelectors({ waitForStable: true })).map((e) => e.name));
+			result.names.push(...(await page.locator('#list').listSelectors({ waitForStable: true })).map((e) => e.name));
+		}
+		result.observing = await page.evaluate(() => window.observing);
+		return JSON.stringify(result);
+	`)
+	require.Equal(t, sobek.PromiseStateFulfilled, got.State(), "%v", got.Result())
+
+	var result struct {
+		Names     []string `json:"names"`
+		Observing int      `json:"observing"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got.Result().String()), &result))
+
+	assert.Equal(t, []string{"Add", "Add", "Add", "Add", "Add", "Add"}, result.Names)
+	assert.Zero(t, result.Observing, "observers still watching the page after the listings")
+}
