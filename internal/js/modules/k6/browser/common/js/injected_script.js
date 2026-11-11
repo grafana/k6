@@ -1856,9 +1856,22 @@ var kCSSTagNameScore = 530;
 var kNthScore = 10000;
 var kCSSFallbackScore = 10000000;
 
+function newSelectorCache() {
+  return { allowText: new k6BrowserNative.Map(), disallowText: new k6BrowserNative.Map(), queries: new k6BrowserNative.Map() };
+}
+
+function queryAllCached(injectedScript, cache, selector, root) {
+  let elements = cache.queries.get(selector);
+  if (elements === undefined) {
+    elements = injectedScript.querySelectorAll(parseSelector(selector), root);
+    cache.queries.set(selector, elements);
+  }
+  return elements;
+}
+
 function generateSelector(injectedScript, targetElement, options) {
   injectedScript._evaluator.begin();
-  const cache = { allowText: new k6BrowserNative.Map(), disallowText: new k6BrowserNative.Map() };
+  const cache = options.cache || newSelectorCache();
   beginAriaCaches();
   try {
     if (!targetElement.matches("input,textarea,select") && !targetElement.isContentEditable) {
@@ -1870,7 +1883,7 @@ function generateSelector(injectedScript, targetElement, options) {
     const selector = joinTokens(targetTokens);
     return {
       selector,
-      elements: injectedScript.querySelectorAll(parseSelector(selector), options.root || targetElement.ownerDocument),
+      elements: queryAllCached(injectedScript, cache, selector, options.root || targetElement.ownerDocument),
     };
   } finally {
     endAriaCaches();
@@ -1900,7 +1913,7 @@ function generateSelectorFor(cache, injectedScript, targetElement, options) {
   candidates.sort((a, b) => combineScores(a.candidate) - combineScores(b.candidate));
 
   for (const { candidate, isTextCandidate } of candidates) {
-    const elements = injectedScript.querySelectorAll(parseSelector(joinTokens(candidate)), options.root || targetElement.ownerDocument);
+    const elements = queryAllCached(injectedScript, cache, joinTokens(candidate), options.root || targetElement.ownerDocument);
     if (!Array.isArray(elements) || !elements.includes(targetElement))
       continue;
     if (elements.length === 1) {
@@ -3295,6 +3308,8 @@ class InjectedScript {
 
     const entries = [];
     const seen = new k6BrowserNative.Set();
+    // One cache for the whole listing: the DOM can't change during this call.
+    const cache = newSelectorCache();
     this._evaluator.begin();
     beginAriaCaches();
     try {
@@ -3303,7 +3318,7 @@ class InjectedScript {
         if (!elementKind || kind !== "all" && kind !== elementKind)
           continue;
         // The generator may pick an ancestor, e.g. the button around a span.
-        const { selector, elements: matches } = generateSelector(this, element, {});
+        const { selector, elements: matches } = generateSelector(this, element, { cache });
         if (!Array.isArray(matches) || matches.length !== 1 || seen.has(matches[0]))
           continue;
         const target = matches[0];

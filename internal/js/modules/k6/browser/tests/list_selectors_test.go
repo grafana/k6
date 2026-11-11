@@ -131,3 +131,58 @@ func TestPageListSelectors(t *testing.T) {
 	assert.Equal(t, interactiveSelectors, result.DefaultKind, "the default kind is interactive")
 	assert.Contains(t, result.BadKindError, "kind")
 }
+
+// Listing items that share a name mustn't re-run the same queries for every
+// item: the DOM queries should grow in step with the number of items.
+func TestPageListSelectorsRepeatedNames(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+
+	got := tb.vu.RunPromise(t, `
+		// Counts the DOM queries that listing n items takes, each with an
+		// "Add" button. A new context each time, so that counters don't stack.
+		const list = async (n) => {
+			const context = await browser.newContext();
+			const page = await context.newPage();
+			let items = '';
+			for (let i = 0; i < n; i++) {
+				items += '<li><span>Item ' + i + '</span><button>Add</button></li>';
+			}
+			await page.setContent('<ul>' + items + '</ul>');
+			await page.evaluate(() => {
+				window.queries = 0;
+				for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype]) {
+					const querySelectorAll = proto.querySelectorAll;
+					proto.querySelectorAll = function (...args) {
+						window.queries++;
+						return querySelectorAll.apply(this, args);
+					};
+				}
+			});
+			const entries = await page.listSelectors();
+			const queries = await page.evaluate(() => window.queries);
+			await context.close();
+			return { entries: entries.length, queries };
+		};
+		return JSON.stringify([await list(20), await list(80)]);
+	`)
+	require.Equal(t, sobek.PromiseStateFulfilled, got.State(), "%v", got.Result())
+
+	var result []struct {
+		Entries int `json:"entries"`
+		Queries int `json:"queries"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got.Result().String()), &result))
+
+	small, big := result[0], result[1]
+	assert.Equal(t, 20, small.Entries)
+	assert.Equal(t, 80, big.Entries)
+	require.Positive(t, small.Queries, "the listing should query the page")
+	// Four times the items: about four times the queries. Re-running the
+	// queries for each item took about ten times as many.
+	assert.LessOrEqual(t, big.Queries, 5*small.Queries,
+		"four times the items took %d queries instead of %d", big.Queries, small.Queries)
+}
