@@ -92,7 +92,8 @@ func TestPageListSelectors(t *testing.T) {
 	// A label with its own pointer cursor isn't listed, only its control.
 	interactive := []string{
 		"email", "search", "remember", "subscribe", "select-all", "size", "notes", "dark-mode",
-		"sign-in", "help", "add-margherita", "add-pepperoni", "promo", "editor",
+		"sign-in", "help", "add-margherita", "add-pepperoni",
+		"apostrophe", "quotes", "chevrons", "backslash", "percent", "tab", "promo", "editor",
 	}
 	content := []string{"heading", "paragraph", "logo", "cart-total", "status", "margherita", "pepperoni", "cell"}
 	assert.Equal(t, interactive, marks(result.Interactive))
@@ -100,7 +101,8 @@ func TestPageListSelectors(t *testing.T) {
 	assert.Equal(t, []string{
 		"heading", "paragraph", "logo", "email", "search", "remember", "subscribe", "select-all",
 		"size", "notes", "dark-mode", "sign-in", "help", "cart-total", "status", "margherita", "add-margherita",
-		"pepperoni", "add-pepperoni", "promo", "editor", "cell",
+		"pepperoni", "add-pepperoni", "apostrophe", "quotes", "chevrons", "backslash", "percent", "tab",
+		"promo", "editor", "cell",
 	}, marks(result.All))
 
 	byCheck := make(map[string]entry)
@@ -132,6 +134,19 @@ func TestPageListSelectors(t *testing.T) {
 
 	assert.Empty(t, byCheck["promo"].Role)
 	assert.Empty(t, byCheck["promo"].Name)
+
+	// Names that need escaping in selectors and in locator code. The loop
+	// above checks that both find the element.
+	for check, name := range map[string]string{
+		"apostrophe": "Don't stop",
+		"quotes":     `Say "hi"`,
+		"chevrons":   "a >> b",
+		"backslash":  `back\slash`,
+		"percent":    "50% off (today)",
+		"tab":        "tab and spaces",
+	} {
+		assert.Equal(t, name, byCheck[check].Name, check)
+	}
 
 	var interactiveSelectors []string
 	for _, e := range result.Interactive {
