@@ -1615,11 +1615,28 @@ func (f *Frame) ID() string {
 	return f.id.String()
 }
 
+// ListSelectorsEntry is an element that ListSelectors lists.
+type ListSelectorsEntry struct {
+	// Kind is "interactive" or "content".
+	Kind string `json:"kind"`
+	// Role is the element's ARIA role, or "" if it has none.
+	Role string `json:"role"`
+	// Name is the element's accessible name, or "" if it has none.
+	Name string `json:"name"`
+	// Checked is true, false or "mixed" for checkable elements, and nil for
+	// others.
+	Checked any `json:"checked,omitempty"`
+	// Locator is the locator code, starting from the page.
+	Locator string `json:"locator"`
+	// Selector matches only this element.
+	Selector string `json:"selector"`
+}
+
 // ListSelectors returns an entry for each element in the frame of the given
 // kind: "interactive" (the default when kind is empty), "content" or "all".
 // Each entry has a selector that matches only that element, and the
 // equivalent locator code.
-func (f *Frame) ListSelectors(kind string) ([]any, error) {
+func (f *Frame) ListSelectors(kind string) ([]ListSelectorsEntry, error) {
 	f.log.Debugf("Frame:ListSelectors", "fid:%s furl:%q kind:%q", f.ID(), f.URL(), kind)
 
 	switch kind {
@@ -1643,9 +1660,9 @@ func (f *Frame) ListSelectors(kind string) ([]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing selectors: %w", err)
 	}
-	entries, ok := result.([]any)
-	if !ok {
-		return nil, fmt.Errorf("unexpected list of selectors: %T", result)
+	var entries []ListSelectorsEntry
+	if err := convert(result, &entries); err != nil {
+		return nil, fmt.Errorf("converting the list of selectors: %w", err)
 	}
 
 	return entries, nil

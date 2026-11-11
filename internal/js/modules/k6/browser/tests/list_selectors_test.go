@@ -35,7 +35,7 @@ func TestPageListSelectors(t *testing.T) {
 			for (const e of await page.listSelectors({ kind })) {
 				const viaSelector = await resolve(page.locator(e.selector));
 				const viaLocator = await resolve(new Function('page', 'return ' + e.locator)(page));
-				result[kind].push({ ...e, viaSelector, viaLocator });
+				result[kind].push({ ...e, keys: Object.keys(e), viaSelector, viaLocator });
 			}
 		}
 		result.defaultKind = (await page.listSelectors()).map((e) => e.selector);
@@ -59,6 +59,7 @@ func TestPageListSelectors(t *testing.T) {
 		Checked     any      `json:"checked"`
 		Locator     string   `json:"locator"`
 		Selector    string   `json:"selector"`
+		Keys        []string `json:"keys"`
 		ViaSelector resolved `json:"viaSelector"`
 		ViaLocator  resolved `json:"viaLocator"`
 	}
@@ -76,6 +77,14 @@ func TestPageListSelectors(t *testing.T) {
 		for _, e := range entries {
 			assert.Equal(t, 1, e.ViaSelector.Count, "selector %s", e.Selector)
 			assert.Equal(t, e.ViaSelector, e.ViaLocator, "locator %s", e.Locator)
+			// The fields are always in the same order, without the optional
+			// ones that don't apply.
+			keys := []string{"kind", "role", "name"}
+			if e.Checked != nil {
+				keys = append(keys, "checked")
+			}
+			keys = append(keys, "locator", "selector")
+			assert.Equal(t, keys, e.Keys, "fields of %s", e.Selector)
 			marks = append(marks, e.ViaSelector.Check)
 		}
 		return marks

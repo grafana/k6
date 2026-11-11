@@ -1464,7 +1464,7 @@ func (p *Page) IsVisible(selector string, opts *FrameIsVisibleOptions) (bool, er
 
 // ListSelectors returns an entry for each element on the page of the given
 // kind. See Frame.ListSelectors.
-func (p *Page) ListSelectors(kind string) ([]any, error) {
+func (p *Page) ListSelectors(kind string) ([]ListSelectorsEntry, error) {
 	p.logger.Debugf("Page:ListSelectors", "sid:%v kind:%q", p.sessionID(), kind)
 
 	return p.MainFrame().ListSelectors(kind)
