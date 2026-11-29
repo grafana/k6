@@ -150,6 +150,26 @@ func TestParserConstructor(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "csv Parser constructor must be called in the init context")
 	})
+
+	t.Run("constructing a parser with an empty delimiter should fail", func(t *testing.T) {
+		t.Parallel()
+
+		r, err := newConfiguredRuntime(t)
+		require.NoError(t, err)
+
+		// Ensure the testdata.csv file is present on the test filesystem.
+		r.VU.InitEnvField.FileSystems["file"] = newTestFs(t, func(fs fsext.Fs) error {
+			return fsext.WriteFile(fs, testFilePath, []byte(csvTestData), 0o644)
+		})
+
+		_, err = r.RunOnEventLoop(wrapInAsyncLambda(fmt.Sprintf(`
+			  const file = await fs.open(%q);
+			  const parser = new csv.Parser(file, { delimiter: '' });
+		`, testFilePath)))
+
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "delimiter must be a single character")
+	})
 }
 
 func TestParserNext(t *testing.T) {
@@ -225,6 +245,35 @@ func TestParserNext(t *testing.T) {
 
 			if (JSON.stringify(value) !== JSON.stringify(["lastname", "firstname", "composer", "born", "died", "dates"])) {
 				throw new Error("Expected header to be 'lastname,firstname,composer,born,died,dates', but got " + value);
+			}
+		`, testFilePath)))
+
+		require.NoError(t, err)
+	})
+
+	t.Run("next with a non-ASCII delimiter should respect delimiter and succeed", func(t *testing.T) {
+		t.Parallel()
+
+		r, err := newConfiguredRuntime(t)
+		require.NoError(t, err)
+
+		// Ensure the testdata.csv file is present on the test filesystem.
+		r.VU.InitEnvField.FileSystems["file"] = newTestFs(t, func(fs fsext.Fs) error {
+			return fsext.WriteFile(fs, testFilePath, []byte(strings.ReplaceAll(csvTestData, ",", "¦")), 0o644)
+		})
+
+		_, err = r.RunOnEventLoop(wrapInAsyncLambda(fmt.Sprintf(`
+			const file = await fs.open(%q);
+			const parser = new csv.Parser(file, { delimiter: '¦' });
+
+			// Parse the header
+			let { done, value } = await parser.next();
+			if (done) {
+				throw new Error("Expected to read a record, but got done=true");
+			}
+
+			if (JSON.stringify(value) !== JSON.stringify(["lastname", "firstname", "composer", "born", "died", "dates"])) {
+				throw new Error("Expected header to be 'lastname¦firstname¦composer¦born¦died¦dates', but got " + value);
 			}
 		`, testFilePath)))
 
@@ -518,6 +567,26 @@ func TestParse(t *testing.T) {
 		`, testFilePath)))
 
 		require.NoError(t, err)
+	})
+
+	t.Run("parse with an empty delimiter should fail", func(t *testing.T) {
+		t.Parallel()
+
+		r, err := newConfiguredRuntime(t)
+		require.NoError(t, err)
+
+		// Ensure the testdata.csv file is present on the test filesystem.
+		r.VU.InitEnvField.FileSystems["file"] = newTestFs(t, func(fs fsext.Fs) error {
+			return fsext.WriteFile(fs, testFilePath, []byte(csvTestData), 0o644)
+		})
+
+		_, err = r.RunOnEventLoop(wrapInAsyncLambda(fmt.Sprintf(`
+			const file = await fs.open(%q);
+			const csvRecords = await csv.parse(file, { delimiter: '' });
+		`, testFilePath)))
+
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "delimiter must be a single character")
 	})
 
 	t.Run("parse respects the skipFirstLine option and should succeed", func(t *testing.T) {
