@@ -259,13 +259,16 @@ func (c *Client) parseRequest(
 				if _, err := fw.Write(data); err != nil {
 					return err
 				}
-			default:
-				fw, err := mpw.CreateFormField(k)
-				if err != nil {
-					return err
+			case []any:
+				// Like in the urlencoded form, an array is sent as one
+				// repeated field per element.
+				for _, el := range ve {
+					if err := writeFormField(mpw, k, formatFormVal(el)); err != nil {
+						return err
+					}
 				}
-
-				if _, err := fw.Write([]byte(formatFormVal(v))); err != nil {
+			default:
+				if err := writeFormField(mpw, k, formatFormVal(v)); err != nil {
 					return err
 				}
 			}
@@ -597,6 +600,16 @@ func (c *Client) parseBatchRequest(key any, val any) (*httpext.ParsedHTTPRequest
 	}
 
 	return c.parseRequest(method, reqURL, body, params)
+}
+
+// writeFormField writes a single plain (non-file) part to a multipart body.
+func writeFormField(mpw *multipart.Writer, name, value string) error {
+	fw, err := mpw.CreateFormField(name)
+	if err != nil {
+		return err
+	}
+	_, err = fw.Write([]byte(value))
+	return err
 }
 
 func requestContainsFile(data map[string]any) bool {
