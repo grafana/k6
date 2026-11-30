@@ -5,7 +5,9 @@ package tests
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/grafana/sobek"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +32,7 @@ func TestPageListSelectors(t *testing.T) {
 			return { count, check: count ? await loc.first().getAttribute('data-check') : '' };
 		};
 		const result = {};
-		for (const kind of ['interactive', 'content', 'all']) {
+		for (const kind of ['interactive', 'content', 'all', 'text']) {
 			result[kind] = [];
 			for (const e of await page.listSelectors({ kind })) {
 				const viaSelector = await resolve(page.locator(e.selector));
@@ -39,6 +41,7 @@ func TestPageListSelectors(t *testing.T) {
 			}
 		}
 		result.defaultKind = (await page.listSelectors()).map((e) => e.selector);
+		result.inTotal = (await page.getByTestId('cart-total').listSelectors({ kind: 'text' })).map((e) => e.text);
 		try {
 			await page.listSelectors({ kind: 'nope' });
 		} catch (e) {
@@ -56,7 +59,9 @@ func TestPageListSelectors(t *testing.T) {
 		Kind        string   `json:"kind"`
 		Role        string   `json:"role"`
 		Name        string   `json:"name"`
+		Text        string   `json:"text"`
 		Checked     any      `json:"checked"`
+		Placeholder string   `json:"placeholder"`
 		Locator     string   `json:"locator"`
 		Selector    string   `json:"selector"`
 		Keys        []string `json:"keys"`
@@ -67,6 +72,8 @@ func TestPageListSelectors(t *testing.T) {
 		Interactive  []entry  `json:"interactive"`
 		Content      []entry  `json:"content"`
 		All          []entry  `json:"all"`
+		TextKind     []entry  `json:"text"`
+		InTotal      []string `json:"inTotal"`
 		DefaultKind  []string `json:"defaultKind"`
 		BadKindError string   `json:"badKindError"`
 	}
@@ -80,8 +87,14 @@ func TestPageListSelectors(t *testing.T) {
 			// The fields are always in the same order, without the optional
 			// ones that don't apply.
 			keys := []string{"kind", "role", "name"}
+			if e.Text != "" {
+				keys = append(keys, "text")
+			}
 			if e.Checked != nil {
 				keys = append(keys, "checked")
+			}
+			if e.Placeholder != "" {
+				keys = append(keys, "placeholder")
 			}
 			keys = append(keys, "locator", "selector")
 			assert.Equal(t, keys, e.Keys, "fields of %s", e.Selector)
@@ -91,18 +104,18 @@ func TestPageListSelectors(t *testing.T) {
 	}
 	// A label with its own pointer cursor isn't listed, only its control.
 	interactive := []string{
-		"email", "search", "remember", "subscribe", "select-all", "size", "notes", "dark-mode",
+		"email", "search", "remember", "subscribe", "select-all", "size", "notes", "dark-mode", "coupon", "newsletter",
 		"sign-in", "help", "add-margherita", "add-pepperoni",
 		"apostrophe", "quotes", "chevrons", "backslash", "percent", "tab", "promo", "editor",
 	}
-	content := []string{"heading", "paragraph", "logo", "cart-total", "status", "margherita", "pepperoni", "cell"}
+	content := []string{"heading", "paragraph", "terms", "logo", "unlinked-label", "cart-total", "status", "margherita", "pepperoni", "cell"}
 	assert.Equal(t, interactive, marks(result.Interactive))
 	assert.Equal(t, content, marks(result.Content))
 	assert.Equal(t, []string{
-		"heading", "paragraph", "logo", "email", "search", "remember", "subscribe", "select-all",
-		"size", "notes", "dark-mode", "sign-in", "help", "cart-total", "status", "margherita", "add-margherita",
-		"pepperoni", "add-pepperoni", "apostrophe", "quotes", "chevrons", "backslash", "percent", "tab",
-		"promo", "editor", "cell",
+		"heading", "paragraph", "terms", "logo", "email", "search", "remember", "subscribe", "select-all",
+		"size", "notes", "dark-mode", "unlinked-label", "coupon", "newsletter", "sign-in", "help", "cart-total", "status",
+		"margherita", "add-margherita", "pepperoni", "add-pepperoni", "apostrophe", "quotes", "chevrons", "backslash",
+		"percent", "tab", "promo", "editor", "cell",
 	}, marks(result.All))
 
 	byCheck := make(map[string]entry)
@@ -122,8 +135,13 @@ func TestPageListSelectors(t *testing.T) {
 	assert.Equal(t, "page.getByRole('button', { name: 'Sign in' })", signIn.Locator)
 	assert.Equal(t, `internal:role=button[name="Sign in"i]`, signIn.Selector)
 	assert.Nil(t, signIn.Checked)
+	assert.Empty(t, signIn.Text, "an entry with a name has no text")
 	assert.Equal(t, "page.getByRole('link', { name: 'Help' })", byCheck["help"].Locator)
 	assert.Equal(t, "page.getByRole('textbox', { name: 'Email' })", byCheck["email"].Locator)
+	// A placeholder hints at the value or its format, beyond what the name says.
+	assert.Equal(t, "name@example.com", byCheck["email"].Placeholder)
+	assert.Equal(t, "Search", byCheck["search"].Placeholder)
+	assert.Empty(t, byCheck["sign-in"].Placeholder)
 	assert.Equal(t, "page.getByRole('heading', { name: 'Pizza shop' })", byCheck["heading"].Locator)
 	assert.Equal(t, "page.getByTestId('cart-total')", byCheck["cart-total"].Locator)
 
@@ -147,6 +165,32 @@ func TestPageListSelectors(t *testing.T) {
 	} {
 		assert.Equal(t, name, byCheck[check].Name, check)
 	}
+
+	// Entries with no accessible name have their visible text, cut to 200 characters.
+	assert.Equal(t, "Free delivery", byCheck["paragraph"].Text)
+	assert.Equal(t, "Deal of the day", byCheck["promo"].Text)
+	assert.Equal(t, "Margherita Add", byCheck["margherita"].Text)
+	terms := byCheck["terms"].Text
+	assert.True(t, strings.HasPrefix(terms, "Delivery is free for every order over twenty pounds"), terms)
+	assert.True(t, strings.HasSuffix(terms, "…"), terms)
+	assert.LessOrEqual(t, utf8.RuneCountInString(terms), 201, terms)
+
+	// A label that isn't linked to a control is the only place its text shows up.
+	assert.Equal(t, "Coupon (hint: PIZZA)", byCheck["unlinked-label"].Text)
+	assert.Equal(t, "page.locator('#coupon')", byCheck["coupon"].Locator)
+
+	// A label whose control is hidden, such as a custom-styled checkbox, is what users click.
+	assert.Equal(t, "Send me the newsletter", byCheck["newsletter"].Text)
+	assert.Equal(t, "page.getByText('Send me the newsletter')", byCheck["newsletter"].Locator)
+
+	// Plain text that no listed element contains, such as a toast; not punctuation,
+	// linked labels or text inside listed elements. "all" doesn't include it.
+	assert.Equal(t, []string{"toast", "age", "source", "no-pointer", "focusable"}, marks(result.TextKind))
+	for _, e := range result.TextKind {
+		assert.Equal(t, "text", e.Kind, e.ViaSelector.Check)
+	}
+	assert.Equal(t, "Saved 3 items to your basket", result.TextKind[0].Text)
+	assert.Equal(t, []string{"£12.50"}, result.InTotal, "inside a listed element, its own text is listed")
 
 	var interactiveSelectors []string
 	for _, e := range result.Interactive {
