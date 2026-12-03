@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -294,7 +295,7 @@ func TestProxyWithHostCheck(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.url, nil)
 			req.Host = tc.host
 			got, err := dialer.proxyWithHostCheck(req, tc.checkHost, proxyFunc)
 			if !tc.expectProxy {
@@ -324,4 +325,101 @@ func TestProxyTargetAddr(t *testing.T) {
 		addr := proxyTargetAddr(u)
 		require.Equal(t, tc.want, addr)
 	}
+}
+
+func TestProxyBlocksTargetBeforeReachingProxy(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxy.Close)
+
+	proxyURL, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+
+	hosts, err := types.NewHosts(map[string]types.Host{
+		"mapped.example": {IP: net.ParseIP("10.1.2.3")},
+	})
+	require.NoError(t, err)
+	blocked, err := types.NewHostnameTrie([]string{"blocked.example"})
+	require.NoError(t, err)
+	ipNet, err := lib.ParseCIDR("10.0.0.0/8")
+	require.NoError(t, err)
+
+	dialer := NewDialer(net.Dialer{}, newResolver())
+	dialer.proxyFunc = http.ProxyURL(proxyURL)
+	dialer.BlockedHostnames = blocked
+	dialer.Hosts = hosts
+	dialer.Blacklist = []*lib.IPNet{ipNet}
+
+	transport := &http.Transport{
+		Proxy:       dialer.ProxyFromEnvironment,
+		DialContext: dialer.DialContext,
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+
+	for _, target := range []string{
+		"http://blocked.example/",
+		"http://10.1.2.3/",
+		"http://mapped.example/",
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err)
+	}
+
+	override, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://allowed.example/", nil)
+	require.NoError(t, err)
+	override.Host = "blocked.example"
+	resp, err := client.Do(override)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://allowed.example/", nil)
+	require.NoError(t, err)
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"http://allowed.example/"}, seen)
+}
+
+func TestProxyFromEnvironmentURLOnlyBlocksTarget(t *testing.T) {
+	t.Parallel()
+
+	proxyURL, err := url.Parse("http://proxy.example:3128")
+	require.NoError(t, err)
+
+	dialer := NewDialer(net.Dialer{}, newResolver())
+	dialer.proxyFunc = http.ProxyURL(proxyURL)
+	blocked, err := types.NewHostnameTrie([]string{"blocked.example"})
+	require.NoError(t, err)
+	dialer.BlockedHostnames = blocked
+
+	proxyFunc := ProxyFromEnvironmentURLOnly(dialer)
+
+	allowedReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://allowed.example/", nil)
+	got, err := proxyFunc(allowedReq)
+	require.NoError(t, err)
+	require.Equal(t, proxyURL, got)
+
+	blockedReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://blocked.example/", nil)
+	got, err = proxyFunc(blockedReq)
+	require.Error(t, err)
+	require.Nil(t, got)
 }

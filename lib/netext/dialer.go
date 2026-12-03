@@ -28,6 +28,10 @@ type Dialer struct {
 	BlockedHostnames *types.HostnameTrie
 	Hosts            *types.Hosts
 
+	// proxyFunc is the underlying proxy lookup. It defaults to
+	// http.ProxyFromEnvironment and tests override it with a local proxy.
+	proxyFunc func(*http.Request) (*url.URL, error)
+
 	BytesRead    int64
 	BytesWritten int64
 }
@@ -35,8 +39,9 @@ type Dialer struct {
 // NewDialer constructs a new Dialer with the given DNS resolver.
 func NewDialer(dialer net.Dialer, resolver Resolver) *Dialer {
 	return &Dialer{
-		Dialer:   dialer,
-		Resolver: resolver,
+		Dialer:    dialer,
+		Resolver:  resolver,
+		proxyFunc: http.ProxyFromEnvironment,
 	}
 }
 
@@ -95,14 +100,12 @@ func (d *Dialer) CheckTargetAddr(addr string) error {
 		host = strings.ToLower(host)
 	}
 	host = strings.TrimSuffix(host, ".")
+	// IP literals are checked before hosts. A forward proxy ignores the hosts
+	// mapping and connects to the literal, so the proxy path blocks it even when
+	// the direct path would rewrite it.
 	ip := net.ParseIP(host)
 	if ip != nil {
-		for _, ipnet := range d.Blacklist {
-			if ipnet.Contains(ip) {
-				return BlackListedIPError{ip: ip, net: ipnet}
-			}
-		}
-		return nil
+		return d.checkIPBlacklist(ip)
 	}
 
 	if d.BlockedHostnames != nil {
@@ -118,14 +121,19 @@ func (d *Dialer) CheckTargetAddr(addr string) error {
 			remote = d.Hosts.Match(host)
 		}
 		if remote != nil && remote.IP != nil {
-			for _, ipnet := range d.Blacklist {
-				if ipnet.Contains(remote.IP) {
-					return BlackListedIPError{ip: remote.IP, net: ipnet}
-				}
-			}
+			return d.checkIPBlacklist(remote.IP)
 		}
 	}
 
+	return nil
+}
+
+func (d *Dialer) checkIPBlacklist(ip net.IP) error {
+	for _, ipnet := range d.Blacklist {
+		if ipnet.Contains(ip) {
+			return BlackListedIPError{ip: ip, net: ipnet}
+		}
+	}
 	return nil
 }
 
@@ -133,11 +141,18 @@ func (d *Dialer) CheckTargetAddr(addr string) error {
 // effective destination the proxy will receive. DialContext cannot do that
 // check when a proxy is used because it receives the proxy address.
 func (d *Dialer) ProxyFromEnvironment(req *http.Request) (*url.URL, error) {
-	return d.proxyWithHostCheck(req, true, http.ProxyFromEnvironment)
+	return d.proxyWithHostCheck(req, true, d.baseProxyFunc())
 }
 
 func (d *Dialer) proxyFromEnvironmentWithHostCheck(req *http.Request, checkHost bool) (*url.URL, error) {
-	return d.proxyWithHostCheck(req, checkHost, http.ProxyFromEnvironment)
+	return d.proxyWithHostCheck(req, checkHost, d.baseProxyFunc())
+}
+
+func (d *Dialer) baseProxyFunc() func(*http.Request) (*url.URL, error) {
+	if d.proxyFunc != nil {
+		return d.proxyFunc
+	}
+	return http.ProxyFromEnvironment
 }
 
 func (d *Dialer) proxyWithHostCheck(
@@ -154,29 +169,38 @@ func (d *Dialer) proxyWithHostCheck(
 		return nil, err
 	}
 
-	// For an HTTP/1 forward proxy Go writes the Host override into the absolute
-	// request target, so the proxy can receive an authority different from the URL.
-	// SOCKS proxies tunnel to the URL destination and only forward Host inside the
-	// tunnel, so they do not need this check.
-	if checkHost && req.URL.Scheme == "http" && req.Host != "" &&
-		proxyURL.Scheme != "socks5" &&
-		proxyURL.Scheme != "socks5h" {
-		host := req.Host
-		if h, port, err := net.SplitHostPort(host); err != nil {
-			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-				host += ":80"
-			} else {
-				host = net.JoinHostPort(host, "80")
-			}
-		} else if port == "" {
-			host = net.JoinHostPort(h, "80")
-		}
-		if err := d.CheckTargetAddr(host); err != nil {
+	if checkHost {
+		if err := d.checkHostOverride(req, proxyURL); err != nil {
 			return nil, err
 		}
 	}
 
 	return proxyURL, nil
+}
+
+// checkHostOverride validates the authority an HTTP/1 forward proxy receives in
+// the absolute request target, which can differ from the URL destination. SOCKS
+// proxies tunnel to the URL destination and only forward Host inside the tunnel.
+func (d *Dialer) checkHostOverride(req *http.Request, proxyURL *url.URL) error {
+	if req.URL.Scheme != "http" || req.Host == "" ||
+		proxyURL.Scheme == "socks5" || proxyURL.Scheme == "socks5h" {
+		return nil
+	}
+	return d.CheckTargetAddr(hostWithDefaultPort(req.Host, "80"))
+}
+
+func hostWithDefaultPort(host, defaultPort string) string {
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			return host + ":" + defaultPort
+		}
+		return net.JoinHostPort(host, defaultPort)
+	}
+	if port == "" {
+		return net.JoinHostPort(h, defaultPort)
+	}
+	return host
 }
 
 func proxyTargetAddr(u *url.URL) string {
@@ -266,10 +290,8 @@ func (d *Dialer) getDialAddr(addr string) (*types.Host, error) {
 		return nil, err
 	}
 
-	for _, ipnet := range d.Blacklist {
-		if ipnet.Contains(remote.IP) {
-			return nil, BlackListedIPError{ip: remote.IP, net: ipnet}
-		}
+	if err := d.checkIPBlacklist(remote.IP); err != nil {
+		return nil, err
 	}
 
 	return remote, nil
