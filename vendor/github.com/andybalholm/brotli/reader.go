@@ -57,6 +57,7 @@ func (r *Reader) Reset(src io.Reader) error {
 	if r.buf == nil {
 		r.buf = make([]byte, readBufSize)
 	}
+	r.in = r.buf[:0]
 	return nil
 }
 
@@ -89,7 +90,7 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 
 		switch result {
 		case decoderResultSuccess:
-			if len(r.in) > 0 {
+			if len(r.in) > 0 || r.buffer_length > 0 {
 				return n, errExcessiveInput
 			}
 			return n, nil
