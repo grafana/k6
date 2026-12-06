@@ -13,6 +13,8 @@ FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0
 # Remove once the base image includes the fix.
 RUN apk upgrade --no-cache zlib
 
+LABEL org.opencontainers.image.source=https://github.com/grafana/k6
+
 RUN adduser -D -u 12345 -g 12345 k6
 COPY --from=builder /usr/bin/k6 /usr/bin/k6
 
