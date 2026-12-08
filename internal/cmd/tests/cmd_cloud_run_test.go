@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,7 +23,6 @@ import (
 	"go.k6.io/k6/v2/internal/cloudapi/v6/v6test"
 	"go.k6.io/k6/v2/internal/cmd"
 	"go.k6.io/k6/v2/internal/lib/testutils"
-	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/lib/fsext"
 )
 
@@ -196,7 +194,7 @@ export const options = {
 
 export default function() {};`
 
-		ts := makeTestState(t, script, []string{"--local-execution", "--tag", "TEST=CO-TEST"})
+		ts := makeTestState(t, script, []string{"--local-execution"})
 
 		srv := provtest.NewServer(t)
 
@@ -255,9 +253,6 @@ export default function() {};`
 			require.NoError(t, err)
 			assert.Greater(t, len(body), 0, "archive upload body should not be empty")
 			assert.Equal(t, "application/x-tar", r.Header.Get("Content-Type"))
-			arc, err := lib.ReadArchive(bytes.NewReader(body))
-			require.NoError(t, err)
-			assert.Equal(t, "CO-TEST", arc.Options.RunTags["TEST"], "archive should include CLI options")
 			w.WriteHeader(http.StatusOK)
 		})
 
@@ -945,10 +940,18 @@ const logsPushPath = "/logs/v1/push"
 
 // logPushRecorder captures cloud log pushes received by the mock server so
 // tests can assert on the pusher wiring (auth header + test_run_id label).
+// It also keeps the uploaded test archive.
 type logPushRecorder struct {
-	mu     sync.Mutex
-	auths  []string
-	bodies []string
+	mu      sync.Mutex
+	auths   []string
+	bodies  []string
+	archive []byte
+}
+
+func (r *logPushRecorder) uploadedArchive() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.archive
 }
 
 func (r *logPushRecorder) handler(w http.ResponseWriter, req *http.Request) {
@@ -969,7 +972,7 @@ func (r *logPushRecorder) snapshot() (auths, bodies []string) {
 // setupLocalExecutionProvMock wires a provisioning mock server for a
 // k6 cloud run --local-execution flow and points ts at it. It mirrors the
 // handlers used by TestCloudRunLocalExecutionNoCloudSecrets. The returned
-// recorder captures any cloud log pushes; the logs push_url is overridden
+// recorder captures any cloud log pushes and the uploaded archive; the logs push_url is overridden
 // onto the mock server so the real logs host is never contacted.
 func setupLocalExecutionProvMock(t *testing.T, ts *GlobalTestState) *logPushRecorder {
 	t.Helper()
@@ -999,7 +1002,11 @@ func setupLocalExecutionProvMock(t *testing.T, ts *GlobalTestState) *logPushReco
 		writeProvJSON(w, http.StatusOK, resp)
 	})
 
-	srv.HandlePresignedUpload(provtest.PresignedUploadPath, func(w http.ResponseWriter, _ *http.Request) {
+	srv.HandlePresignedUpload(provtest.PresignedUploadPath, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		rec.mu.Lock()
+		rec.archive = body
+		rec.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
 
