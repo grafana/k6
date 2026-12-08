@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"go.k6.io/k6/v2/internal/cloudapi/v6/v6test"
 	"go.k6.io/k6/v2/internal/cmd"
 	"go.k6.io/k6/v2/internal/lib/testutils"
+	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/lib/fsext"
 )
 
@@ -194,7 +196,7 @@ export const options = {
 
 export default function() {};`
 
-		ts := makeTestState(t, script, []string{"--local-execution"})
+		ts := makeTestState(t, script, []string{"--local-execution", "--tag", "TEST=CO-TEST"})
 
 		srv := provtest.NewServer(t)
 
@@ -253,6 +255,9 @@ export default function() {};`
 			require.NoError(t, err)
 			assert.Greater(t, len(body), 0, "archive upload body should not be empty")
 			assert.Equal(t, "application/x-tar", r.Header.Get("Content-Type"))
+			arc, err := lib.ReadArchive(bytes.NewReader(body))
+			require.NoError(t, err)
+			assert.Equal(t, "CO-TEST", arc.Options.RunTags["TEST"], "archive should include CLI options")
 			w.WriteHeader(http.StatusOK)
 		})
 
