@@ -147,59 +147,20 @@ func (d *Dialer) checkBlacklist(ip net.IP) error {
 // on the proxy side is not caught, because resolving it locally would break targets that only
 // the proxy can resolve.
 func (d *Dialer) CheckTargetAddr(addr string) error {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
+	remote, _, _, err := d.findLocalRemote(addr)
+	if err != nil || remote == nil {
 		return err
 	}
-
-	ip := net.ParseIP(host)
-	if d.BlockedHostnames != nil && ip == nil {
-		if match, blocked := d.BlockedHostnames.Contains(host); blocked {
-			return BlockedHostError{hostname: host, match: match}
-		}
-	}
-
-	if d.Hosts != nil {
-		remote, err := d.getConfiguredHost(addr, host, port)
-		if err != nil {
-			return err
-		}
-		if remote != nil {
-			ip = remote.IP
-		}
-	}
-
-	if ip == nil {
-		return nil
-	}
-	return d.checkBlacklist(ip)
+	return d.checkBlacklist(remote.IP)
 }
 
 func (d *Dialer) findRemote(addr string) (*types.Host, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
+	remote, host, port, err := d.findLocalRemote(addr)
+	if err != nil || remote != nil {
+		return remote, err
 	}
 
-	ip := net.ParseIP(host)
-	if d.BlockedHostnames != nil && ip == nil {
-		if match, blocked := d.BlockedHostnames.Contains(host); blocked {
-			return nil, BlockedHostError{hostname: host, match: match}
-		}
-	}
-
-	if d.Hosts != nil {
-		remote, e := d.getConfiguredHost(addr, host, port)
-		if e != nil || remote != nil {
-			return remote, e
-		}
-	}
-
-	if ip != nil {
-		return types.NewHost(ip, port)
-	}
-
-	ip, err = d.Resolver.LookupIP(host)
+	ip, err := d.Resolver.LookupIP(host)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +170,38 @@ func (d *Dialer) findRemote(addr string) (*types.Host, error) {
 	}
 
 	return types.NewHost(ip, port)
+}
+
+// findLocalRemote applies blockHostnames and hosts to addr ("host:port") without DNS. It returns
+// the remote from a hosts entry or an IP literal, or a nil remote with the split host and port
+// when addr is a hostname that still has to be resolved. findRemote and CheckTargetAddr share it,
+// so direct and proxied connections apply the same rules in the same order.
+func (d *Dialer) findLocalRemote(addr string) (remote *types.Host, host, port string, err error) {
+	host, port, err = net.SplitHostPort(addr)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	ip := net.ParseIP(host)
+	if d.BlockedHostnames != nil && ip == nil {
+		if match, blocked := d.BlockedHostnames.Contains(host); blocked {
+			return nil, "", "", BlockedHostError{hostname: host, match: match}
+		}
+	}
+
+	if d.Hosts != nil {
+		remote, err = d.getConfiguredHost(addr, host, port)
+		if err != nil || remote != nil {
+			return remote, host, port, err
+		}
+	}
+
+	if ip != nil {
+		remote, err = types.NewHost(ip, port)
+		return remote, host, port, err
+	}
+
+	return nil, host, port, nil
 }
 
 func (d *Dialer) getConfiguredHost(addr, host, port string) (*types.Host, error) {

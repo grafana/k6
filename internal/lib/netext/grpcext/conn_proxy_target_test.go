@@ -31,7 +31,7 @@ func (r noLookupResolver) LookupIP(host string) (net.IP, error) {
 func startCountingProxy(t *testing.T) (*url.URL, *atomic.Int64, chan string) {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 
