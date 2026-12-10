@@ -268,6 +268,14 @@ func connectRemoteBrowser(
 			return b, nil
 		}
 
+		// An initialization failure happens before any dialling and comes from
+		// the configuration, not from the browser, so every attempt and every
+		// iteration would fail the same way. Return it unwrapped so the caller
+		// keeps treating it as permanent.
+		if errors.Is(err, chromium.ErrInit) {
+			return nil, err
+		}
+
 		if attempt == remoteConnectAttempts {
 			break
 		}
@@ -313,8 +321,19 @@ func newBrowserRegistry(
 			connect := func(wsURL string) (*common.Browser, error) {
 				return bt.Connect(ctx, vuCtx, wsURL) //nolint:wrapcheck
 			}
-			b, err := connectRemoteBrowser(ctx, remote, connect, remoteConnectBackoff, vuLogger(vu))
+			// vuCtx gates the retries, not ctx: ctx is deliberately
+			// background-derived so the k6 event system owns the chromium
+			// lifecycle, so waiting on it would never return and a VU cancelled
+			// during ramp-down would still sit through the remaining attempts.
+			// The connection itself still takes ctx, for that same lifecycle.
+			b, err := connectRemoteBrowser(vuCtx, remote, connect, remoteConnectBackoff, vuLogger(vu))
 			if err != nil {
+				// A permanent failure must keep aborting the run; only an
+				// unreachable browser is demoted to an iteration error.
+				if errors.Is(err, chromium.ErrInit) {
+					return nil, err //nolint:wrapcheck
+				}
+
 				return nil, fmt.Errorf("%w: %w", errRemoteBrowserConnect, err)
 			}
 

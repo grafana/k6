@@ -17,6 +17,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"go.k6.io/k6/v2/internal/js/modules/k6/browser/chromium"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext/k6test"
@@ -572,6 +573,26 @@ func TestConnectRemoteBrowser(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, remoteConnectAttempts, attempts)
+	})
+
+	// An initialization failure is a configuration problem, not an unreachable
+	// browser: retrying it cannot help, and demoting it to an iteration error
+	// would let a misconfigured run finish green.
+	t.Run("does_not_retry_an_initialization_failure", func(t *testing.T) {
+		t.Parallel()
+
+		var attempts int
+		connect := func(string) (*common.Browser, error) {
+			attempts++
+			return nil, fmt.Errorf("%w: unsupported browser type", chromium.ErrInit)
+		}
+
+		_, err := connectRemoteBrowser(context.Background(), newRemote(t, "WS_URL_1"), connect, 0, discard)
+
+		require.Error(t, err)
+		assert.Equal(t, 1, attempts, "a permanent failure must not be retried")
+		assert.ErrorIs(t, err, chromium.ErrInit, "the caller must be able to recognize it as permanent")
+		assert.NotErrorIs(t, err, errRemoteBrowserConnect, "it must not be demoted to an iteration error")
 	})
 
 	// The regression from grafana/k6#5492: a browser that never answers must

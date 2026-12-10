@@ -8,6 +8,8 @@ import (
 	"sort"
 	"testing"
 
+	"go.uber.org/goleak"
+
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext/k6test"
@@ -33,6 +35,49 @@ func TestBrowserTypeInitParsesEnvWithoutScenario(t *testing.T) {
 	_, opts, _, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
 	require.NoError(t, err)
 	require.NotNil(t, opts)
+}
+
+// TestBrowserTypeConnectCleansUpOnDialFailure pins the cleanup of a connection
+// that fails at the DevTools handshake.
+//
+// link starts BrowserProcess.handleClose on a context derived from ctx, which
+// is deliberately background-derived so that the k6 event system owns the
+// chromium lifecycle. When the dial inside NewBrowser then fails, no browser
+// exists for anyone to close, so connect must tear that context down itself or
+// the goroutine blocks for the whole run. The registry retries an unreachable
+// remote browser, so the leak would otherwise accumulate per attempt.
+//
+// Deliberately not parallel (nolint:paralleltest): goleak compares against a
+// snapshot of the running goroutines, which a concurrently starting test would
+// pollute.
+//
+//nolint:paralleltest
+func TestBrowserTypeConnectCleansUpOnDialFailure(t *testing.T) {
+	defer goleak.VerifyNone(t,
+		goleak.IgnoreCurrent(),
+		goleak.IgnoreTopFunction("internal/poll.(*syncIOWorkerState).run"),
+	)
+
+	vu := k6test.NewVU(t)
+	bt := NewBrowserType(vu)
+	vu.ActivateVU()
+
+	vuCtx, opts, logger, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
+	require.NoError(t, err)
+
+	// A port with nothing behind it: the dial fails inside NewBrowser, after
+	// link has already started the process goroutine.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	wsURL := "ws://" + ln.Addr().String() + "/devtools/browser/dead"
+	require.NoError(t, ln.Close())
+
+	for range 3 {
+		b, cerr := bt.connect(context.Background(), vuCtx, wsURL, opts, logger)
+		require.Error(t, cerr, "connecting to a closed port must fail")
+		require.Nil(t, b)
+	}
 }
 
 // TestValidateWSEndpoint pins the fast-fail validation for connectOverCDP

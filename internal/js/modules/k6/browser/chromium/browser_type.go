@@ -23,6 +23,13 @@ import (
 	k6lib "go.k6.io/k6/v2/lib"
 )
 
+// ErrInit wraps a failure to initialize the browser type, which happens before
+// any browser is launched or dialled: an unsupported browser type, an invalid
+// K6_BROWSER_TIMEOUT, and so on. Such a failure comes from the configuration
+// rather than from the browser, so it will recur identically on every
+// iteration and callers should treat it as permanent.
+var ErrInit = errors.New("initializing browser type")
+
 // BrowserType provides methods to launch a Chrome browser instance or connect to an existing one.
 // It's the entry point for interacting with the browser.
 type BrowserType struct {
@@ -187,7 +194,7 @@ func validateWSEndpoint(wsEndpoint string) error {
 func (b *BrowserType) Connect(ctx, vuCtx context.Context, wsEndpoint string) (*common.Browser, error) {
 	vuCtx, browserOpts, logger, err := b.init(vuCtx, true, k6ext.GetScenarioOpts(b.vu.Context(), b.vu))
 	if err != nil {
-		return nil, fmt.Errorf("initializing browser type: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrInit, err)
 	}
 
 	bp, err := b.connect(ctx, vuCtx, wsEndpoint, browserOpts, logger)
@@ -205,7 +212,7 @@ func (b *BrowserType) Connect(ctx, vuCtx context.Context, wsEndpoint string) (*c
 func (b *BrowserType) connect(
 	ctx, vuCtx context.Context, wsURL string, opts *common.BrowserOptions, logger *log.Logger,
 ) (*common.Browser, error) {
-	browserProc, err := b.link(ctx, wsURL, logger)
+	browserProc, closeProc, err := b.link(ctx, wsURL, logger)
 	if browserProc == nil {
 		return nil, fmt.Errorf("connecting to browser: %w", err)
 	}
@@ -218,24 +225,39 @@ func (b *BrowserType) connect(
 		ctx, browserCtx, browserCtxCancel, browserProc, opts, logger,
 	)
 	if err != nil {
+		// link started the browser process's handleClose goroutine on a
+		// context derived from ctx, which is deliberately background-derived
+		// so that the k6 event system owns the chromium lifecycle. Nothing
+		// has been handed to a caller that could close this browser, so
+		// without cancelling here that goroutine blocks for the whole run.
+		// A remote browser that refuses the DevTools handshake fails exactly
+		// this way, and the registry now retries, so the leak would otherwise
+		// accumulate per attempt.
+		browserCtxCancel()
+		closeProc(fmt.Errorf("connecting to browser: %w", err))
+
 		return nil, fmt.Errorf("connecting to browser: %w", err)
 	}
 
 	return browser, nil
 }
 
+// link creates the browser process value for an already running remote browser.
+// On success it returns the process and a function that tears down the process
+// context, which the caller must call if it cannot hand the process to a
+// browser that will own it.
 func (b *BrowserType) link(
 	ctx context.Context,
 	wsURL string, logger *log.Logger,
-) (*common.BrowserProcess, error) {
+) (*common.BrowserProcess, context.CancelCauseFunc, error) {
 	bProcCtx, bProcCtxCancel := context.WithCancelCause(ctx)
 	p, err := common.NewRemoteBrowserProcess(bProcCtx, wsURL, bProcCtxCancel, logger)
 	if err != nil {
 		bProcCtxCancel(fmt.Errorf("failed to connect to remote browser process: %w", err))
-		return nil, err //nolint:wrapcheck
+		return nil, bProcCtxCancel, err //nolint:wrapcheck
 	}
 
-	return p, nil
+	return p, bProcCtxCancel, nil
 }
 
 // Launch allocates a new Chrome browser process and returns a new Browser value,
