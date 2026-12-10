@@ -3,10 +3,14 @@ package browser
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/grafana/sobek"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -512,4 +516,172 @@ func TestParseTracesMetadata(t *testing.T) {
 			assert.Equal(t, tc.expMetadata, metadata)
 		})
 	}
+}
+
+func TestConnectRemoteBrowser(t *testing.T) {
+	t.Parallel()
+
+	// newRemote builds a registry serving the given WS URLs.
+	newRemote := func(tb testing.TB, urls ...string) *remoteRegistry {
+		tb.Helper()
+
+		r, err := newRemoteRegistry(func(key string) (string, bool) {
+			if key == env.InstanceScenarios {
+				return "", false
+			}
+			return strings.Join(urls, ","), true
+		})
+		require.NoError(tb, err)
+		require.True(tb, r.isRemote, "registry must serve remote browsers")
+
+		return r
+	}
+
+	discard := vuLogger(k6test.NewVU(t))
+
+	t.Run("succeeds_on_first_attempt", func(t *testing.T) {
+		t.Parallel()
+
+		var attempts int
+		connect := func(string) (*common.Browser, error) {
+			attempts++
+			return nil, nil //nolint:nilnil // the registry never dereferences it here
+		}
+
+		_, err := connectRemoteBrowser(context.Background(), newRemote(t, "WS_URL_1"), connect, 0, discard)
+
+		require.NoError(t, err)
+		assert.Equal(t, 1, attempts, "a connection that works must not be retried")
+	})
+
+	t.Run("retries_until_one_succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		var attempts int
+		connect := func(string) (*common.Browser, error) {
+			attempts++
+			if attempts < remoteConnectAttempts {
+				return nil, errors.New("i/o timeout")
+			}
+			return nil, nil //nolint:nilnil // the registry never dereferences it here
+		}
+
+		_, err := connectRemoteBrowser(
+			context.Background(), newRemote(t, "WS_URL_1", "WS_URL_2"), connect, 0, discard,
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, remoteConnectAttempts, attempts)
+	})
+
+	// The regression from grafana/k6#5492: a browser that never answers must
+	// surface as an error to the caller, having been retried, and must not take
+	// the test run down with it.
+	t.Run("gives_up_after_the_attempts_are_spent", func(t *testing.T) {
+		t.Parallel()
+
+		var attempts int
+		connect := func(string) (*common.Browser, error) {
+			attempts++
+			return nil, errors.New("i/o timeout")
+		}
+
+		_, err := connectRemoteBrowser(context.Background(), newRemote(t, "WS_URL_1"), connect, 0, discard)
+
+		require.Error(t, err)
+		assert.Equal(t, remoteConnectAttempts, attempts)
+		assert.ErrorContains(t, err, "i/o timeout", "the last failure must reach the caller")
+		assert.ErrorContains(t, err, strconv.Itoa(remoteConnectAttempts), "the error must say how often we tried")
+	})
+
+	t.Run("stops_when_the_context_is_done", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+
+		var attempts int
+		connect := func(string) (*common.Browser, error) {
+			attempts++
+			cancel()
+			return nil, errors.New("i/o timeout")
+		}
+
+		_, err := connectRemoteBrowser(ctx, newRemote(t, "WS_URL_1"), connect, time.Minute, discard)
+
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, attempts, "a cancelled context must not be waited out or retried")
+	})
+}
+
+// A browser the VU cannot reach must fail that iteration and leave the test run
+// alone. Before grafana/k6#5492 was fixed, any build failure on IterStart called
+// k6ext.Abortf, which interrupts the runtime and ends the whole run — reported
+// downstream as if the user had stopped it.
+func TestBrowserRegistryIterStartBuildFailure(t *testing.T) {
+	t.Parallel()
+
+	remote, err := newRemoteRegistry(func(string) (string, bool) { return "", false })
+	require.NoError(t, err)
+
+	newRegistry := func(tb testing.TB, buildErr error) (*k6test.VU, *browserRegistry) {
+		tb.Helper()
+
+		vu := k6test.NewVU(tb)
+		r := newBrowserRegistry(context.Background(), vu, remote, &pidRegistry{}, nil)
+		// Replaced before the VU is activated, so the channel send in
+		// StartIteration orders this write before the handler's read.
+		r.buildFn = func(context.Context, context.Context) (*common.Browser, error) {
+			return nil, buildErr
+		}
+		vu.ActivateVU()
+
+		return vu, r
+	}
+
+	t.Run("unreachable_remote_browser_fails_only_the_iteration", func(t *testing.T) {
+		t.Parallel()
+
+		cause := fmt.Errorf("%w: after 3 attempts: i/o timeout", errRemoteBrowserConnect)
+		vu, r := newRegistry(t, cause)
+
+		vu.StartIteration(t, k6test.WithIteration(0))
+
+		// The run continues: an interrupted runtime would fail this.
+		_, err := vu.Runtime().RunString("1+1")
+		require.NoError(t, err, "the test run must not be aborted by an unreachable browser")
+
+		assert.Equal(t, 0, r.browserCount())
+
+		// The iteration that asked for a browser gets the real reason, not
+		// "browser not found in registry".
+		_, err = r.getBrowser(0)
+		require.ErrorIs(t, err, errRemoteBrowserConnect)
+		assert.ErrorContains(t, err, "i/o timeout")
+
+		// And it is not held against the next iteration.
+		vu.EndIteration(t, k6test.WithIteration(0))
+		_, err = r.getBrowser(0)
+		assert.ErrorIs(t, err, errBrowserNotFoundInRegistry)
+	})
+
+	t.Run("other_build_failures_still_abort_the_run", func(t *testing.T) {
+		t.Parallel()
+
+		vu, r := newRegistry(t, errors.New("launching browser: executable file not found"))
+
+		vu.StartIteration(t, k6test.WithIteration(0))
+
+		// A browser k6 cannot launch will not appear on the next iteration
+		// either, so aborting remains the right call. Abortf runs after the
+		// iteration event is released, so give it a moment to land.
+		require.Eventually(t, func() bool {
+			var interrupted *sobek.InterruptedError
+			_, err := vu.Runtime().RunString("1+1")
+
+			return errors.As(err, &interrupted)
+		}, time.Second, 10*time.Millisecond, "a permanent failure must still abort the run")
+
+		_, err := r.getBrowser(0)
+		assert.ErrorIs(t, err, errBrowserNotFoundInRegistry, "no build error is recorded for an aborting failure")
+	})
 }

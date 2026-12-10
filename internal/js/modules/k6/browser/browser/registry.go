@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
@@ -33,6 +36,25 @@ import (
 // might happen if browser type option is not set in scenario definition.
 var errBrowserNotFoundInRegistry = errors.New("browser not found in registry. " +
 	"make sure to set browser type option in scenario definition in order to use the browser module")
+
+// errRemoteBrowserConnect wraps every failure to obtain a remote browser for an
+// iteration. Unlike a failure to launch a local browser, this says nothing about
+// the script and may not hold for the next iteration: the browser is someone
+// else's process, reached over the network. It is therefore reported to the
+// iteration that asked for the browser instead of aborting the test run.
+var errRemoteBrowserConnect = errors.New("connecting to remote browser")
+
+const (
+	// remoteConnectAttempts is how many times k6 tries to reach a remote browser
+	// at the start of an iteration before giving up on that iteration.
+	remoteConnectAttempts = 3
+
+	// remoteConnectBackoff is the pause between those attempts. It is short on
+	// purpose: each attempt already carries the browser connect timeout, and the
+	// point of retrying is to land on a different browser from the pool rather
+	// than to wait for one to recover.
+	remoteConnectBackoff = 500 * time.Millisecond
+)
 
 // pidRegistry keeps track of the launched browser process IDs.
 type pidRegistry struct {
@@ -190,11 +212,84 @@ type browserRegistry struct {
 	// IterEnd and Exit. A slice (not a single slot) so a repeat connect in the
 	// same iteration does not clobber the first.
 	userManaged map[int64][]*common.Browser
+	// buildErr holds, per iteration, the reason a remote browser could not be
+	// reached on IterStart. getBrowser hands it to the script so the iteration
+	// fails with the real cause instead of "browser not found in registry".
+	buildErr map[int64]error
 
 	buildFn browserBuildFunc
 }
 
 type browserBuildFunc func(ctx, vuCtx context.Context) (*common.Browser, error)
+
+// vuLogger returns the VU's logger, or a discarding one before the VU has any
+// state. handleIterEvents runs on its own goroutine, so it can observe a VU that
+// is not in an iteration yet.
+func vuLogger(vu k6modules.VU) logrus.FieldLogger {
+	if state := vu.State(); state != nil && state.Logger != nil {
+		return state.Logger
+	}
+
+	discard := logrus.New()
+	discard.SetOutput(io.Discard)
+
+	return discard
+}
+
+// connectRemoteBrowser connects to a browser from the remote registry, retrying
+// up to remoteConnectAttempts times. Every attempt asks the registry for a URL
+// again: the registry picks from the pool at random, so where a scenario has
+// several browsers a retry is likely to target a different one than the attempt
+// that just failed.
+//
+// It returns the last error once the attempts are spent, and stops early if ctx
+// is done.
+func connectRemoteBrowser(
+	ctx context.Context,
+	remote *remoteRegistry,
+	connect func(wsURL string) (*common.Browser, error),
+	backoff time.Duration,
+	logger logrus.FieldLogger,
+) (*common.Browser, error) {
+	var err error
+	for attempt := 1; attempt <= remoteConnectAttempts; attempt++ {
+		wsURL, ok := remote.isRemoteBrowser()
+		if !ok {
+			// The registry stopped offering remote browsers mid-retry. Nothing
+			// left to connect to, so surface what we have.
+			break
+		}
+
+		var b *common.Browser
+		if b, err = connect(wsURL); err == nil {
+			if attempt > 1 {
+				logger.Infof("connected to remote browser %q on attempt %d", wsURL, attempt)
+			}
+			return b, nil
+		}
+
+		if attempt == remoteConnectAttempts {
+			break
+		}
+
+		logger.Warnf(
+			"connecting to remote browser %q failed (attempt %d of %d), retrying: %v",
+			wsURL, attempt, remoteConnectAttempts, err,
+		)
+
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w (after %d attempts): %w", ctx.Err(), attempt, err)
+		case <-time.After(backoff):
+		}
+	}
+
+	if err == nil {
+		err = errors.New("no remote browser available")
+	}
+
+	return nil, fmt.Errorf("after %d attempts: %w", remoteConnectAttempts, err)
+}
 
 // newBrowserRegistry should only take a background context, not a context from
 // k6 (i.e. vu). The reason for this is that we want to control the chromium
@@ -214,25 +309,23 @@ func newBrowserRegistry(
 ) *browserRegistry {
 	bt := chromium.NewBrowserType(vu)
 	builder := func(ctx, vuCtx context.Context) (*common.Browser, error) {
-		var (
-			err                    error
-			b                      *common.Browser
-			wsURL, isRemoteBrowser = remote.isRemoteBrowser()
-		)
+		if _, isRemoteBrowser := remote.isRemoteBrowser(); isRemoteBrowser {
+			connect := func(wsURL string) (*common.Browser, error) {
+				return bt.Connect(ctx, vuCtx, wsURL) //nolint:wrapcheck
+			}
+			b, err := connectRemoteBrowser(ctx, remote, connect, remoteConnectBackoff, vuLogger(vu))
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errRemoteBrowserConnect, err)
+			}
 
-		if isRemoteBrowser {
-			b, err = bt.Connect(ctx, vuCtx, wsURL)
-			if err != nil {
-				return nil, err //nolint:wrapcheck
-			}
-		} else {
-			var pid int
-			b, pid, err = bt.Launch(ctx, vuCtx)
-			if err != nil {
-				return nil, err //nolint:wrapcheck
-			}
-			pids.registerPid(pid)
+			return b, nil
 		}
+
+		b, pid, err := bt.Launch(ctx, vuCtx)
+		if err != nil {
+			return nil, err //nolint:wrapcheck
+		}
+		pids.registerPid(pid)
 
 		return b, nil
 	}
@@ -242,6 +335,7 @@ func newBrowserRegistry(
 		tracesMetadata: tracesMetadata,
 		m:              make(map[int64]*common.Browser),
 		userManaged:    make(map[int64][]*common.Browser),
+		buildErr:       make(map[int64]error),
 		buildFn:        builder,
 	}
 
@@ -327,6 +421,22 @@ func (r *browserRegistry) handleIterEvents(
 
 			b, err := r.buildFn(ctx, tracedCtx)
 			if err != nil {
+				// An unreachable remote browser fails this iteration only. The
+				// browser runs outside k6, so a refused or timed-out connection
+				// is an infrastructure fault that the next iteration, landing on
+				// another browser from the pool, may not hit. Aborting the run
+				// here would end a 34k-VU test over one unresponsive container,
+				// and report it as if the user had stopped it.
+				if errors.Is(err, errRemoteBrowserConnect) {
+					// Recorded before Done: once the iteration is released it may
+					// reach for the browser straight away, and it should find the
+					// reason rather than errBrowserNotFoundInRegistry.
+					r.setBuildErr(data.Iteration, err)
+					vuLogger(r.vu).Warnf("iteration %d: %v", data.Iteration, err)
+					e.Done()
+					// Continue so we don't block the k6 event system producer.
+					continue
+				}
 				e.Done()
 				k6ext.Abortf(vuCtx, "error building browser on IterStart: %v", err)
 				// Continue so we don't block the k6 event system producer.
@@ -396,13 +506,27 @@ func (r *browserRegistry) getBrowser(id int64) (*common.Browser, error) {
 	if b, ok := r.m[id]; ok {
 		return b, nil
 	}
+	if err, ok := r.buildErr[id]; ok {
+		return nil, err
+	}
 
 	return nil, errBrowserNotFoundInRegistry
+}
+
+// setBuildErr records why this iteration has no browser, so that the script
+// gets the real reason when it reaches for one.
+func (r *browserRegistry) setBuildErr(id int64, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.buildErr[id] = err
 }
 
 func (r *browserRegistry) deleteBrowser(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	delete(r.buildErr, id)
 
 	if b, ok := r.m[id]; ok {
 		b.Close()
@@ -427,6 +551,7 @@ func (r *browserRegistry) clear() {
 		b.Close()
 		delete(r.m, id)
 	}
+	clear(r.buildErr)
 	for iter, browsers := range r.userManaged {
 		for _, b := range browsers {
 			b.Close()
