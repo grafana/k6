@@ -52,7 +52,11 @@ func (sink *extendedTrendSink) MapPrompb(series metrics.TimeSeries, t time.Time)
 	tg.CacheNameIndex()
 
 	for stat, statfn := range sink.trendStats {
-		tg.Append(stat, adaptUnit(series.Metric.Contains, statfn(sink.TrendSink)))
+		value := statfn(sink.TrendSink)
+		if stat != "count" {
+			value = adaptUnit(series.Metric.Contains, value)
+		}
+		tg.Append(stat, value)
 	}
 	return tg.series
 }
