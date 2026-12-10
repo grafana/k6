@@ -54,4 +54,10 @@ const (
 
 	// MarkedAsFailed indicates that the test was marked as failed.
 	MarkedAsFailed ExitCode = 110
+
+	// DependencyUnavailable indicates that the test was stopped because
+	// something k6 depends on, and does not control, was unavailable. It is
+	// distinct from ScriptAborted so that a caller watching the process can
+	// tell a dependency failing from the script stopping itself.
+	DependencyUnavailable ExitCode = 111
 )
