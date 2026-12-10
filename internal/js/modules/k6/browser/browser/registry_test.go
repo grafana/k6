@@ -555,24 +555,45 @@ func TestConnectRemoteBrowser(t *testing.T) {
 		assert.Equal(t, 1, attempts, "a connection that works must not be retried")
 	})
 
-	t.Run("retries_until_one_succeeds", func(t *testing.T) {
+	// One dead browser in a healthy pool costs the iteration nothing: the walk
+	// moves on and the iteration gets a working browser.
+	t.Run("moves_on_when_one_browser_is_unreachable", func(t *testing.T) {
 		t.Parallel()
 
 		var attempts int
 		connect := func(string) (*common.Browser, error) {
 			attempts++
-			if attempts < remoteConnectAttempts {
+			if attempts == 1 {
 				return nil, errors.New("i/o timeout")
 			}
 			return nil, nil //nolint:nilnil // the registry never dereferences it here
 		}
 
 		_, err := connectRemoteBrowser(
-			context.Background(), newRemote(t, "WS_URL_1", "WS_URL_2"), connect, 0, discard,
+			context.Background(), newRemote(t, "WS_URL_1", "WS_URL_2", "WS_URL_3"), connect, 0, discard,
 		)
 
 		require.NoError(t, err)
-		assert.Equal(t, remoteConnectAttempts, attempts)
+		assert.Equal(t, 2, attempts, "the walk must stop at the first browser that answers")
+	})
+
+	// Every browser is tried exactly once, so that exhausting the pool is
+	// evidence that the pool really is down rather than that we were unlucky.
+	t.Run("tries_every_browser_exactly_once", func(t *testing.T) {
+		t.Parallel()
+
+		urls := []string{"WS_URL_1", "WS_URL_2", "WS_URL_3", "WS_URL_4"}
+
+		var tried []string
+		connect := func(wsURL string) (*common.Browser, error) {
+			tried = append(tried, wsURL)
+			return nil, errors.New("i/o timeout")
+		}
+
+		_, err := connectRemoteBrowser(context.Background(), newRemote(t, urls...), connect, 0, discard)
+
+		require.Error(t, err)
+		assert.ElementsMatch(t, urls, tried, "every browser must be tried, and none of them twice")
 	})
 
 	// An initialization failure is a configuration problem, not an unreachable
@@ -595,26 +616,32 @@ func TestConnectRemoteBrowser(t *testing.T) {
 		assert.NotErrorIs(t, err, errRemoteBrowserConnect, "it must not be demoted to an iteration error")
 	})
 
-	// The regression from grafana/k6#5492: a browser that never answers must
-	// surface as an error to the caller, having been retried, and must not take
-	// the test run down with it.
-	t.Run("gives_up_after_the_attempts_are_spent", func(t *testing.T) {
+	// A pool with nothing answering in it is an unusable scenario, not one bad
+	// browser, so it must be reported as permanent: failing iteration after
+	// iteration instead would let the run finish green with every iteration
+	// broken. See the exit-code discussion on grafana/k6#5492.
+	t.Run("reports_the_pool_as_down_when_no_browser_answers", func(t *testing.T) {
 		t.Parallel()
 
-		var attempts int
-		connect := func(string) (*common.Browser, error) {
-			attempts++
-			return nil, errors.New("i/o timeout")
+		urls := []string{"WS_URL_1", "WS_URL_2", "WS_URL_3"}
+
+		connect := func(wsURL string) (*common.Browser, error) {
+			return nil, fmt.Errorf("i/o timeout on %s", wsURL)
 		}
 
-		_, err := connectRemoteBrowser(context.Background(), newRemote(t, "WS_URL_1"), connect, 0, discard)
+		_, err := connectRemoteBrowser(context.Background(), newRemote(t, urls...), connect, 0, discard)
 
 		require.Error(t, err)
-		assert.Equal(t, remoteConnectAttempts, attempts)
-		assert.ErrorContains(t, err, "i/o timeout", "the last failure must reach the caller")
-		assert.ErrorContains(t, err, strconv.Itoa(remoteConnectAttempts), "the error must say how often we tried")
+		assert.ErrorIs(t, err, errRemoteBrowserPoolDown, "the caller must recognize this as permanent")
+		assert.NotErrorIs(t, err, errRemoteBrowserConnect, "it must not be demoted to an iteration error")
+		assert.ErrorContains(t, err, strconv.Itoa(len(urls)), "the error must say how many were tried")
+		for _, wsURL := range urls {
+			assert.ErrorContains(t, err, wsURL, "every browser's failure must reach the caller")
+		}
 	})
 
+	// A VU cancelled during ramp-down must not abort the run: it has simply gone
+	// away, which says nothing about the pool.
 	t.Run("stops_when_the_context_is_done", func(t *testing.T) {
 		t.Parallel()
 
@@ -627,11 +654,40 @@ func TestConnectRemoteBrowser(t *testing.T) {
 			return nil, errors.New("i/o timeout")
 		}
 
-		_, err := connectRemoteBrowser(ctx, newRemote(t, "WS_URL_1"), connect, time.Minute, discard)
+		_, err := connectRemoteBrowser(
+			ctx, newRemote(t, "WS_URL_1", "WS_URL_2", "WS_URL_3"), connect, time.Minute, discard,
+		)
 
 		require.ErrorIs(t, err, context.Canceled)
-		assert.Equal(t, 1, attempts, "a cancelled context must not be waited out or retried")
+		assert.NotErrorIs(t, err, errRemoteBrowserPoolDown, "a cancelled VU must not abort the run")
+		assert.Equal(t, 1, attempts, "a cancelled context must not be waited out")
 	})
+}
+
+// browserPool must keep spreading VUs over the pool the way isRemoteBrowser's
+// random pick does, while still covering every browser exactly once. Walking
+// from a fixed index would send every VU to the same browser first.
+func TestRemoteRegistryBrowserPool(t *testing.T) {
+	t.Parallel()
+
+	urls := []string{"WS_URL_1", "WS_URL_2", "WS_URL_3", "WS_URL_4"}
+
+	r, err := newRemoteRegistry(func(key string) (string, bool) {
+		if key == env.InstanceScenarios {
+			return "", false
+		}
+		return strings.Join(urls, ","), true
+	})
+	require.NoError(t, err)
+
+	firsts := make(map[string]struct{})
+	for range 50 {
+		pool := r.browserPool()
+		require.ElementsMatch(t, urls, pool, "the pool must hold every browser exactly once")
+		firsts[pool[0]] = struct{}{}
+	}
+
+	assert.Greater(t, len(firsts), 1, "the walk must not always start at the same browser")
 }
 
 // A browser the VU cannot reach must fail that iteration and leave the test run
@@ -662,7 +718,7 @@ func TestBrowserRegistryIterStartBuildFailure(t *testing.T) {
 	t.Run("unreachable_remote_browser_fails_only_the_iteration", func(t *testing.T) {
 		t.Parallel()
 
-		cause := fmt.Errorf("%w: after 3 attempts: i/o timeout", errRemoteBrowserConnect)
+		cause := fmt.Errorf("%w: context canceled: WS_URL_1: i/o timeout", errRemoteBrowserConnect)
 		vu, r := newRegistry(t, cause)
 
 		vu.StartIteration(t, k6test.WithIteration(0))
@@ -683,6 +739,25 @@ func TestBrowserRegistryIterStartBuildFailure(t *testing.T) {
 		vu.EndIteration(t, k6test.WithIteration(0))
 		_, err = r.getBrowser(0)
 		assert.ErrorIs(t, err, errBrowserNotFoundInRegistry)
+	})
+
+	// The counterpart: when the whole pool is down there is no working browser
+	// to fail over to, so the run must still stop rather than complete with
+	// every iteration broken and a zero exit code.
+	t.Run("an_unreachable_pool_aborts_the_run", func(t *testing.T) {
+		t.Parallel()
+
+		cause := fmt.Errorf("%w (3 tried): i/o timeout", errRemoteBrowserPoolDown)
+		vu, _ := newRegistry(t, cause)
+
+		vu.StartIteration(t, k6test.WithIteration(0))
+
+		require.Eventually(t, func() bool {
+			var interrupted *sobek.InterruptedError
+			_, err := vu.Runtime().RunString("1+1")
+
+			return errors.As(err, &interrupted)
+		}, time.Second, 10*time.Millisecond, "an unusable pool must abort the test run")
 	})
 
 	t.Run("other_build_failures_still_abort_the_run", func(t *testing.T) {

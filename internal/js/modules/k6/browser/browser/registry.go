@@ -37,24 +37,27 @@ import (
 var errBrowserNotFoundInRegistry = errors.New("browser not found in registry. " +
 	"make sure to set browser type option in scenario definition in order to use the browser module")
 
-// errRemoteBrowserConnect wraps every failure to obtain a remote browser for an
-// iteration. Unlike a failure to launch a local browser, this says nothing about
-// the script and may not hold for the next iteration: the browser is someone
-// else's process, reached over the network. It is therefore reported to the
-// iteration that asked for the browser instead of aborting the test run.
+// errRemoteBrowserConnect wraps a failure to obtain a remote browser that is not
+// the whole pool being down: in practice, giving up because the VU's context
+// ended while we were still working through the pool. That says nothing about
+// the script and does not hold for the next iteration, so it is reported to the
+// iteration that asked for the browser rather than aborting the test run.
+//
+// A single unreachable browser does not reach here at all: connectRemoteBrowser
+// moves on to the next one in the pool and the iteration carries on as normal.
 var errRemoteBrowserConnect = errors.New("connecting to remote browser")
 
-const (
-	// remoteConnectAttempts is how many times k6 tries to reach a remote browser
-	// at the start of an iteration before giving up on that iteration.
-	remoteConnectAttempts = 3
+// errRemoteBrowserPoolDown reports that every browser in the pool refused the
+// connection. That is not one bad browser but an unusable scenario, so it keeps
+// aborting the test run rather than failing iteration after iteration in
+// silence.
+var errRemoteBrowserPoolDown = errors.New("all remote browsers are unreachable")
 
-	// remoteConnectBackoff is the pause between those attempts. It is short on
-	// purpose: each attempt already carries the browser connect timeout, and the
-	// point of retrying is to land on a different browser from the pool rather
-	// than to wait for one to recover.
-	remoteConnectBackoff = 500 * time.Millisecond
-)
+// remoteConnectBackoff is the pause between connection attempts. It is short on
+// purpose: each attempt already carries the browser connect timeout, and the
+// point of moving on is to reach a different browser in the pool rather than to
+// wait for one to recover.
+const remoteConnectBackoff = 500 * time.Millisecond
 
 // pidRegistry keeps track of the launched browser process IDs.
 type pidRegistry struct {
@@ -191,6 +194,27 @@ func (r *remoteRegistry) isRemoteBrowser() (string, bool) {
 	return wsURL, true
 }
 
+// browserPool returns the registered WS URLs, ordered from a random offset so
+// that VUs still spread themselves across the pool, as isRemoteBrowser's random
+// pick does. Walking the result visits every browser exactly once, which is how
+// connectRemoteBrowser can tell one unreachable browser from a pool that is
+// entirely unreachable.
+func (r *remoteRegistry) browserPool() []string {
+	if !r.isRemote || len(r.wsURLs) == 0 {
+		return nil
+	}
+
+	offset, _ := rand.Int(rand.Reader, big.NewInt(int64(len(r.wsURLs))))
+	start := int(offset.Int64())
+
+	pool := make([]string, 0, len(r.wsURLs))
+	for i := range r.wsURLs {
+		pool = append(pool, r.wsURLs[(start+i)%len(r.wsURLs)])
+	}
+
+	return pool
+}
+
 // browserRegistry stores a single VU browser instances
 // indexed per iteration.
 type browserRegistry struct {
@@ -236,14 +260,15 @@ func vuLogger(vu k6modules.VU) logrus.FieldLogger {
 	return discard
 }
 
-// connectRemoteBrowser connects to a browser from the remote registry, retrying
-// up to remoteConnectAttempts times. Every attempt asks the registry for a URL
-// again: the registry picks from the pool at random, so where a scenario has
-// several browsers a retry is likely to target a different one than the attempt
-// that just failed.
+// connectRemoteBrowser connects to a browser from the remote registry, walking
+// the scenario's pool from a random offset and trying each browser at most once.
+// The random offset keeps VUs spread across the pool; visiting every browser
+// exactly once is what lets the caller tell a single unreachable browser, which
+// only costs this iteration, from a pool that is unreachable in its entirety,
+// which costs the test run.
 //
-// It returns the last error once the attempts are spent, and stops early if ctx
-// is done.
+// It returns errRemoteBrowserPoolDown, wrapping what each browser said, once the
+// pool is exhausted, and stops early if ctx is done.
 func connectRemoteBrowser(
 	ctx context.Context,
 	remote *remoteRegistry,
@@ -251,52 +276,53 @@ func connectRemoteBrowser(
 	backoff time.Duration,
 	logger logrus.FieldLogger,
 ) (*common.Browser, error) {
-	var err error
-	for attempt := 1; attempt <= remoteConnectAttempts; attempt++ {
-		wsURL, ok := remote.isRemoteBrowser()
-		if !ok {
-			// The registry stopped offering remote browsers mid-retry. Nothing
-			// left to connect to, so surface what we have.
-			break
-		}
+	pool := remote.browserPool()
+	if len(pool) == 0 {
+		return nil, fmt.Errorf("%w: the pool is empty", errRemoteBrowserPoolDown)
+	}
 
-		var b *common.Browser
-		if b, err = connect(wsURL); err == nil {
-			if attempt > 1 {
-				logger.Infof("connected to remote browser %q on attempt %d", wsURL, attempt)
+	failures := make([]error, 0, len(pool))
+	for i, wsURL := range pool {
+		b, err := connect(wsURL)
+		if err == nil {
+			if i > 0 {
+				logger.Infof(
+					"connected to remote browser %q after %d unreachable browser(s)", wsURL, i,
+				)
 			}
+
 			return b, nil
 		}
 
 		// An initialization failure happens before any dialling and comes from
-		// the configuration, not from the browser, so every attempt and every
+		// the configuration, not from the browser, so every browser and every
 		// iteration would fail the same way. Return it unwrapped so the caller
 		// keeps treating it as permanent.
 		if errors.Is(err, chromium.ErrInit) {
 			return nil, err
 		}
 
-		if attempt == remoteConnectAttempts {
+		failures = append(failures, fmt.Errorf("%s: %w", wsURL, err))
+
+		if i == len(pool)-1 {
 			break
 		}
 
 		logger.Warnf(
-			"connecting to remote browser %q failed (attempt %d of %d), retrying: %v",
-			wsURL, attempt, remoteConnectAttempts, err,
+			"remote browser %q is unreachable (%d of %d tried), trying the next one: %v",
+			wsURL, i+1, len(pool), err,
 		)
 
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%w (after %d attempts): %w", ctx.Err(), attempt, err)
+			return nil, fmt.Errorf("%w: %w", ctx.Err(), errors.Join(failures...))
 		case <-time.After(backoff):
 		}
 	}
 
-	if err == nil {
-		err = errors.New("no remote browser available")
-	}
-
-	return nil, fmt.Errorf("after %d attempts: %w", remoteConnectAttempts, err)
+	return nil, fmt.Errorf(
+		"%w (%d tried): %w", errRemoteBrowserPoolDown, len(pool), errors.Join(failures...),
+	)
 }
 
 // newBrowserRegistry should only take a background context, not a context from
@@ -328,9 +354,12 @@ func newBrowserRegistry(
 			// The connection itself still takes ctx, for that same lifecycle.
 			b, err := connectRemoteBrowser(vuCtx, remote, connect, remoteConnectBackoff, vuLogger(vu))
 			if err != nil {
-				// A permanent failure must keep aborting the run; only an
-				// unreachable browser is demoted to an iteration error.
-				if errors.Is(err, chromium.ErrInit) {
+				// Permanent failures keep aborting the run: a configuration
+				// error, and a pool with nothing left answering in it. Only a
+				// browser that failed while others still answer is demoted to
+				// an iteration error, because the next iteration draws again
+				// and may well get a working one.
+				if errors.Is(err, chromium.ErrInit) || errors.Is(err, errRemoteBrowserPoolDown) {
 					return nil, err //nolint:wrapcheck
 				}
 
