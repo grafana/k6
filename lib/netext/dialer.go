@@ -4,9 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/idna"
 
 	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/lib/types"
@@ -23,6 +28,10 @@ type Dialer struct {
 	BlockedHostnames *types.HostnameTrie
 	Hosts            *types.Hosts
 
+	// proxyFunc is the underlying proxy lookup. It defaults to
+	// http.ProxyFromEnvironment and tests override it with a local proxy.
+	proxyFunc func(*http.Request) (*url.URL, error)
+
 	BytesRead    int64
 	BytesWritten int64
 }
@@ -30,8 +39,9 @@ type Dialer struct {
 // NewDialer constructs a new Dialer with the given DNS resolver.
 func NewDialer(dialer net.Dialer, resolver Resolver) *Dialer {
 	return &Dialer{
-		Dialer:   dialer,
-		Resolver: resolver,
+		Dialer:    dialer,
+		Resolver:  resolver,
+		proxyFunc: http.ProxyFromEnvironment,
 	}
 }
 
@@ -67,6 +77,164 @@ func (d *Dialer) DialContext(ctx context.Context, proto, addr string) (net.Conn,
 	}
 	conn = &Conn{conn, &d.BytesRead, &d.BytesWritten}
 	return conn, err
+}
+
+// CheckTargetAddr applies the configured hostname and IP restrictions to a
+// target without resolving a hostname. It is used before a request is handed
+// to a forward proxy, where DialContext only sees the proxy address.
+func (d *Dialer) CheckTargetAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+
+	// Scoped IPv6 literals are still IP destinations for the proxy; compare
+	// their zone-free address against the blacklist.
+	if i := strings.LastIndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	// Match the transport's ASCII form for IDNs and Unicode-mapped IPv4.
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil && ascii != "" {
+		host = ascii
+	} else {
+		host = strings.ToLower(host)
+	}
+	host = strings.TrimSuffix(host, ".")
+	// IP literals are checked before hosts. A forward proxy ignores the hosts
+	// mapping and connects to the literal, so the proxy path blocks it even when
+	// the direct path would rewrite it.
+	ip := net.ParseIP(host)
+	if ip != nil {
+		return d.checkIPBlacklist(ip)
+	}
+
+	if d.BlockedHostnames != nil {
+		if match, blocked := d.BlockedHostnames.Contains(host); blocked {
+			return BlockedHostError{hostname: host, match: match}
+		}
+	}
+
+	if d.Hosts != nil {
+		_, port, _ := net.SplitHostPort(addr)
+		remote := d.Hosts.Match(net.JoinHostPort(host, port))
+		if remote == nil {
+			remote = d.Hosts.Match(host)
+		}
+		if remote != nil && remote.IP != nil {
+			return d.checkIPBlacklist(remote.IP)
+		}
+	}
+
+	return nil
+}
+
+func (d *Dialer) checkIPBlacklist(ip net.IP) error {
+	for _, ipnet := range d.Blacklist {
+		if ipnet.Contains(ip) {
+			return BlackListedIPError{ip: ip, net: ipnet}
+		}
+	}
+	return nil
+}
+
+// ProxyFromEnvironment returns the proxy for the request after checking the
+// effective destination the proxy will receive. DialContext cannot do that
+// check when a proxy is used because it receives the proxy address.
+func (d *Dialer) ProxyFromEnvironment(req *http.Request) (*url.URL, error) {
+	return d.proxyWithHostCheck(req, true, d.baseProxyFunc())
+}
+
+func (d *Dialer) proxyFromEnvironmentWithHostCheck(req *http.Request, checkHost bool) (*url.URL, error) {
+	return d.proxyWithHostCheck(req, checkHost, d.baseProxyFunc())
+}
+
+func (d *Dialer) baseProxyFunc() func(*http.Request) (*url.URL, error) {
+	if d.proxyFunc != nil {
+		return d.proxyFunc
+	}
+	return http.ProxyFromEnvironment
+}
+
+func (d *Dialer) proxyWithHostCheck(
+	req *http.Request,
+	checkHost bool,
+	proxyFunc func(*http.Request) (*url.URL, error),
+) (*url.URL, error) {
+	proxyURL, err := proxyFunc(req)
+	if err != nil || proxyURL == nil {
+		return proxyURL, err
+	}
+
+	if err := d.CheckTargetAddr(proxyTargetAddr(req.URL)); err != nil {
+		return nil, err
+	}
+
+	if checkHost {
+		if err := d.checkHostOverride(req, proxyURL); err != nil {
+			return nil, err
+		}
+	}
+
+	return proxyURL, nil
+}
+
+// checkHostOverride validates the authority an HTTP/1 forward proxy receives in
+// the absolute request target, which can differ from the URL destination. SOCKS
+// proxies tunnel to the URL destination and only forward Host inside the tunnel.
+func (d *Dialer) checkHostOverride(req *http.Request, proxyURL *url.URL) error {
+	if req.URL.Scheme != "http" || req.Host == "" ||
+		proxyURL.Scheme == "socks5" || proxyURL.Scheme == "socks5h" {
+		return nil
+	}
+	return d.CheckTargetAddr(hostWithDefaultPort(req.Host, "80"))
+}
+
+func hostWithDefaultPort(host, defaultPort string) string {
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			return host + ":" + defaultPort
+		}
+		return net.JoinHostPort(host, defaultPort)
+	}
+	if port == "" {
+		return net.JoinHostPort(h, defaultPort)
+	}
+	return host
+}
+
+func proxyTargetAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch u.Scheme {
+		case "https", "wss":
+			port = "443"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+// ProxyFromEnvironment returns a proxy callback for a DialContexter. Custom
+// dialers that only implement DialContext keep the default environment lookup.
+func ProxyFromEnvironment(d lib.DialContexter) func(*http.Request) (*url.URL, error) {
+	if dialer, ok := d.(*Dialer); ok {
+		return dialer.ProxyFromEnvironment
+	}
+	return http.ProxyFromEnvironment
+}
+
+// ProxyFromEnvironmentURLOnly is like ProxyFromEnvironment but checks only the
+// URL destination. WebSocket dialers use it because they send CONNECT to the URL
+// authority and forward a Host override inside the tunnel.
+func ProxyFromEnvironmentURLOnly(d lib.DialContexter) func(*http.Request) (*url.URL, error) {
+	if dialer, ok := d.(*Dialer); ok {
+		return func(req *http.Request) (*url.URL, error) {
+			return dialer.proxyFromEnvironmentWithHostCheck(req, false)
+		}
+	}
+	return http.ProxyFromEnvironment
 }
 
 // ResolveAddr looks up the IP address for the given host and optionally port.
@@ -122,10 +290,8 @@ func (d *Dialer) getDialAddr(addr string) (*types.Host, error) {
 		return nil, err
 	}
 
-	for _, ipnet := range d.Blacklist {
-		if ipnet.Contains(remote.IP) {
-			return nil, BlackListedIPError{ip: remote.IP, net: ipnet}
-		}
+	if err := d.checkIPBlacklist(remote.IP); err != nil {
+		return nil, err
 	}
 
 	return remote, nil
