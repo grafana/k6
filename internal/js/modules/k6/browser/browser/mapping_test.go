@@ -577,6 +577,7 @@ type pageAPI interface { //nolint:interfacebloat
 	IsEnabled(selector string, opts sobek.Value) (bool, error)
 	IsHidden(selector string, opts sobek.Value) (bool, error)
 	IsVisible(selector string, opts sobek.Value) (bool, error)
+	ListSelectors(opts sobek.Value) ([]common.ListSelectorsEntry, error)
 	Locator(selector string, opts sobek.Value) *common.Locator
 	FrameLocator(selector string) *common.FrameLocator
 	MainFrame() *common.Frame
