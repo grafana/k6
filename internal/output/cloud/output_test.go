@@ -354,6 +354,15 @@ func TestOutputGetStatusRun(t *testing.T) {
 		)
 		assert.Equal(t, cloudapi.RunStatusAbortedSystem, o.getRunStatus(errWithReason))
 	})
+	// A dependency k6 could not reach is not the user stopping the run, which
+	// is what an InterruptError reports by default.
+	t.Run("WithDependencyAbortReason", func(t *testing.T) {
+		t.Parallel()
+		o := Output{}
+		err := errext.NewDependencyInterrupt("remote browser unreachable")
+		assert.Equal(t, cloudapi.RunStatusAbortedSystem, o.getRunStatus(err))
+		assert.NotEqual(t, cloudapi.RunStatusAbortedUser, o.getRunStatus(err))
+	})
 }
 
 func TestOutputProxyAddMetricSamples(t *testing.T) {

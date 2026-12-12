@@ -37,7 +37,13 @@ func mapTestErrorToNotifyCode(testErr error) *notifyError {
 			return nil
 		case errext.AbortedByScriptError:
 			return &notifyError{Code: 8035, Reason: testErr.Error()}
-		case errext.AbortedByTimeout, errext.AbortedByOutput:
+		case errext.AbortedByTimeout, errext.AbortedByOutput, errext.AbortedByDependency:
+			// 8034 is k6-cloud's "unknown execution error", which is the
+			// existing code for a run that stopped for a reason that is
+			// neither the script nor the user. A dependency failure deserves
+			// its own code, but a code k6-cloud does not know is treated as an
+			// unknown error anyway, so sending one buys nothing until the
+			// receiving side learns it. Narrow this once it has.
 			return &notifyError{Code: 8034, Reason: testErr.Error()}
 		}
 	}
