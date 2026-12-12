@@ -890,6 +890,32 @@ func TestParseHTML(t *testing.T) {
 				assert.Equal(t, "This is the footer.", elem.InnerHTML().String())
 			}
 		})
+		t.Run("-ve index of the first element", func(t *testing.T) {
+			v, err := rt.RunString(`doc.find("body").children().get(-5)`)
+			if assert.NoError(t, err) {
+				elem, ok := v.Export().(Element)
+				if assert.True(t, ok, "get(-5) should return the first of the 5 elements") {
+					assert.Equal(t, "h1", elem.NodeName())
+				}
+			}
+		})
+		t.Run("-ve index on a single element", func(t *testing.T) {
+			v, err := rt.RunString(`doc.find("h1").get(-1)`)
+			if assert.NoError(t, err) {
+				elem, ok := v.Export().(Element)
+				if assert.True(t, ok, "get(-1) should return the only element") {
+					assert.Equal(t, "Lorem ipsum", elem.InnerHTML().String())
+				}
+			}
+		})
+		t.Run("Out of range index", func(t *testing.T) {
+			for _, idx := range []string{"5", "-6"} {
+				v, err := rt.RunString(`doc.find("body").children().get(` + idx + `)`)
+				if assert.NoError(t, err) {
+					assert.True(t, sobek.IsUndefined(v), "get(%s) should be undefined", idx)
+				}
+			}
+		})
 	})
 	t.Run("ToArray", func(t *testing.T) {
 		t.Parallel()
