@@ -43,6 +43,7 @@ const (
 	ResourceTypeCSPViolationReport ResourceType = "CSPViolationReport"
 	ResourceTypePreflight          ResourceType = "Preflight"
 	ResourceTypeFedCM              ResourceType = "FedCM"
+	ResourceTypeEmailVerification  ResourceType = "EmailVerification"
 	ResourceTypeOther              ResourceType = "Other"
 )
 
@@ -259,6 +260,7 @@ type Request struct {
 	TrustTokenParams *TrustTokenParams         `json:"trustTokenParams,omitempty,omitzero"` // Set for requests when the TrustToken API is used. Contains the parameters passed by the developer (e.g. via "fetch") as understood by the backend.
 	IsSameSite       bool                      `json:"isSameSite"`                          // True if this resource request is considered to be the 'same site' as the request corresponding to the main frame.
 	IsAdRelated      bool                      `json:"isAdRelated"`                         // True when the resource request is ad-related.
+	AdProvenance     *cdp.AdProvenance         `json:"adProvenance,omitempty,omitzero"`     // The provenance of an ad resource request, if it is ad-related and provenance is available.
 }
 
 // SignedCertificateTimestamp details of a signed certificate timestamp
@@ -1297,11 +1299,12 @@ const (
 	DeviceBoundSessionFetchResultFailedToUnwrapKey                                 DeviceBoundSessionFetchResult = "FailedToUnwrapKey"
 	DeviceBoundSessionFetchResultSessionDeletedDuringRefresh                       DeviceBoundSessionFetchResult = "SessionDeletedDuringRefresh"
 	DeviceBoundSessionFetchResultCrossOriginRegistrationSiteNotIncluded            DeviceBoundSessionFetchResult = "CrossOriginRegistrationSiteNotIncluded"
-	DeviceBoundSessionFetchResultInvalidPreProvisionedKeyInitiatorMissing          DeviceBoundSessionFetchResult = "InvalidPreProvisionedKeyInitiatorMissing"
 	DeviceBoundSessionFetchResultPreProvisionedKeyAccessNotGranted                 DeviceBoundSessionFetchResult = "PreProvisionedKeyAccessNotGranted"
 	DeviceBoundSessionFetchResultPreProvisionedKeyNotFound                         DeviceBoundSessionFetchResult = "PreProvisionedKeyNotFound"
 	DeviceBoundSessionFetchResultAttestationCertificationError                     DeviceBoundSessionFetchResult = "AttestationCertificationError"
 	DeviceBoundSessionFetchResultAttestationSigningError                           DeviceBoundSessionFetchResult = "AttestationSigningError"
+	DeviceBoundSessionFetchResultFederatedRegistrationRedirected                   DeviceBoundSessionFetchResult = "FederatedRegistrationRedirected"
+	DeviceBoundSessionFetchResultCrossSiteRefreshSessionConfig                     DeviceBoundSessionFetchResult = "CrossSiteRefreshSessionConfig"
 )
 
 // DeviceBoundSessionFailedRequest details about a failed device bound
@@ -1424,13 +1427,14 @@ func (t InitiatorType) String() string {
 
 // InitiatorType values.
 const (
-	InitiatorTypeParser         InitiatorType = "parser"
-	InitiatorTypeScript         InitiatorType = "script"
-	InitiatorTypePreload        InitiatorType = "preload"
-	InitiatorTypeSignedExchange InitiatorType = "SignedExchange"
-	InitiatorTypePreflight      InitiatorType = "preflight"
-	InitiatorTypeFedCM          InitiatorType = "FedCM"
-	InitiatorTypeOther          InitiatorType = "other"
+	InitiatorTypeParser            InitiatorType = "parser"
+	InitiatorTypeScript            InitiatorType = "script"
+	InitiatorTypePreload           InitiatorType = "preload"
+	InitiatorTypeSignedExchange    InitiatorType = "SignedExchange"
+	InitiatorTypePreflight         InitiatorType = "preflight"
+	InitiatorTypeFedCM             InitiatorType = "FedCM"
+	InitiatorTypeEmailVerification InitiatorType = "EmailVerification"
+	InitiatorTypeOther             InitiatorType = "other"
 )
 
 // AuthChallengeSource source of the authentication challenge.
