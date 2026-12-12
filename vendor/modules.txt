@@ -209,7 +209,7 @@ github.com/grpc-ecosystem/go-grpc-middleware/util/metautils
 github.com/grpc-ecosystem/grpc-gateway/v2/internal/httprule
 github.com/grpc-ecosystem/grpc-gateway/v2/runtime
 github.com/grpc-ecosystem/grpc-gateway/v2/utilities
-# github.com/icholy/digest v1.2.0
+# github.com/icholy/digest v1.2.1
 ## explicit; go 1.22
 github.com/icholy/digest
 github.com/icholy/digest/internal/param
