@@ -23,6 +23,18 @@ type ActivateTargetParams struct {
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Target#method-activateTarget
 var ActivateTarget = cdp.Command[ActivateTargetParams, cdp.Empty]{Method: CommandActivateTarget}
 
+// LoadTargetParams are the parameters of the command Target.loadTarget.
+type LoadTargetParams struct {
+	TargetID ID `json:"targetId"`
+}
+
+// LoadTarget starts loading an unloaded tab target without focusing it and
+// returns without waiting for the load to finish. Does nothing if the tab is
+// already loaded, is loading, or crashed.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Target#method-loadTarget
+var LoadTarget = cdp.Command[LoadTargetParams, cdp.Empty]{Method: CommandLoadTarget}
+
 // AttachToTargetParams are the parameters of the command
 // Target.attachToTarget.
 type AttachToTargetParams struct {
@@ -337,6 +349,7 @@ var TargetInfoChanged = cdp.Event[EventTargetInfoChanged]{Method: "Target.target
 // Command names.
 const (
 	CommandActivateTarget         = "Target.activateTarget"
+	CommandLoadTarget             = "Target.loadTarget"
 	CommandAttachToTarget         = "Target.attachToTarget"
 	CommandAttachToBrowserTarget  = "Target.attachToBrowserTarget"
 	CommandCloseTarget            = "Target.closeTarget"

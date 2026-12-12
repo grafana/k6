@@ -328,6 +328,7 @@ func (t SetDeviceMetricsOverrideScrollbarType) String() string {
 // SetDeviceMetricsOverrideScrollbarType values.
 const (
 	SetDeviceMetricsOverrideScrollbarTypeOverlay SetDeviceMetricsOverrideScrollbarType = "overlay"
+	SetDeviceMetricsOverrideScrollbarTypeClassic SetDeviceMetricsOverrideScrollbarType = "classic"
 	SetDeviceMetricsOverrideScrollbarTypeDefault SetDeviceMetricsOverrideScrollbarType = "default"
 )
 

@@ -283,7 +283,7 @@ var GetMatchedStylesForNode = cdp.Command[GetMatchedStylesForNodeParams, GetMatc
 // GetEnvironmentVariablesResult is the result of the command
 // CSS.getEnvironmentVariables.
 type GetEnvironmentVariablesResult struct {
-	EnvironmentVariables jsonv2.Value `json:"environmentVariables,omitempty,omitzero"`
+	EnvironmentVariables jsonv2.Value `json:"environmentVariables,omitzero"`
 }
 
 // GetEnvironmentVariables returns the values of the default UA-defined
