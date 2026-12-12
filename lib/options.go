@@ -10,6 +10,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 
 	"gopkg.in/guregu/null.v3"
 
@@ -590,6 +591,12 @@ func (o Options) ForEachSpecified(structTag string, callback func(key string, va
 			}
 		case reflect.Slice:
 			shouldCall = fieldVal.Len() > 0
+			if raw, ok := value.(json.RawMessage); ok && shouldCall {
+				var decoded any
+				if err := json.Unmarshal(raw, &decoded); err == nil {
+					value = decoded
+				}
+			}
 		case reflect.Map:
 			shouldCall = fieldVal.Len() > 0
 		case reflect.Pointer:
@@ -603,6 +610,7 @@ func (o Options) ForEachSpecified(structTag string, callback func(key string, va
 			if !ok {
 				key = fieldType.Name
 			}
+			key, _, _ = strings.Cut(key, ",")
 
 			callback(key, value)
 		}
