@@ -51,7 +51,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download ${{ matrix.platform }} --repo grafana/gotip --pattern 'go.zip'
-          unzip go.zip -d $HOME/sdk
+          # The windows-2025 runner image stopped shipping `unzip` on the Git
+          # bash PATH in 20261207.335.1, so fall back to 7-Zip, which every
+          # GitHub-hosted Windows image provides.
+          if command -v unzip >/dev/null 2>&1; then
+            unzip go.zip -d "$HOME/sdk"
+          else
+            7z x go.zip -o"$HOME/sdk"
+          fi
           echo "GOROOT=$HOME/sdk/gotip" >> "$GITHUB_ENV"
           echo "GOPATH=$HOME/go" >> "$GITHUB_ENV"
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
