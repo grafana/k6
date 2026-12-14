@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"go.k6.io/k6/v2/errext"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/chromium"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
@@ -328,7 +329,7 @@ func (r *browserRegistry) handleIterEvents(
 			b, err := r.buildFn(ctx, tracedCtx)
 			if err != nil {
 				e.Done()
-				k6ext.Abortf(vuCtx, "error building browser on IterStart: %v", err)
+				abortOnBuildFailure(vuCtx, err)
 				// Continue so we don't block the k6 event system producer.
 				// Test will be aborted by k6, which will previously send the
 				// 'Exit' event so browser resources cleanup can be guaranteed.
@@ -352,6 +353,26 @@ func (r *browserRegistry) handleIterEvents(
 
 		e.Done()
 	}
+}
+
+// abortOnBuildFailure halts the test run because a browser could not be built
+// for this iteration, which is permanent: every later iteration would fail the
+// same way.
+//
+// It keeps the abort attributed to whatever made the browser unavailable. A
+// remote browser that cannot be reached is a dependency failure, and reporting
+// it as a script abort tells users their script called execution.test.abort()
+// when it did not, sending them looking for code that does not exist.
+func abortOnBuildFailure(vuCtx context.Context, err error) {
+	const format = "error building browser on IterStart: %v"
+
+	if hasReason, ok := errors.AsType[errext.HasAbortReason](err); ok &&
+		hasReason.AbortReason() == errext.AbortedByDependency {
+		k6ext.AbortDependencyf(vuCtx, format, err)
+		return
+	}
+
+	k6ext.Abortf(vuCtx, format, err)
 }
 
 func (r *browserRegistry) handleExitEvent(exitCh <-chan *k6event.Event, unsubscribeFn func()) {

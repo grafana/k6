@@ -2,10 +2,12 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2515,6 +2517,51 @@ func TestBrowserPermissions(t *testing.T) {
 			assert.Contains(t, loglines[0].Message, tt.expectedError)
 		})
 	}
+}
+
+// TestBrowserRemoteUnreachableAbortsAsDependency locks in the exit code k6
+// reports when the remote browser it was told to use cannot be reached. The
+// run still aborts, as it always has: every later iteration would fail the
+// same way. What must not happen is reporting it as a script abort (108),
+// which tells users execution.test.abort() was called when it was not.
+func TestBrowserRemoteUnreachableAbortsAsDependency(t *testing.T) {
+	t.Parallel()
+
+	// Take a port and hand it straight back, so connecting to it is refused
+	// rather than left hanging.
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	wsURL := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
+	require.NoError(t, l.Close())
+
+	script := `
+	import { browser } from 'k6/browser';
+
+	export const options = {
+		scenarios: {
+			browser: {
+				executor: 'shared-iterations',
+				options: {
+					browser: {
+						type: 'chromium',
+					},
+				},
+			},
+		},
+	}
+
+	export default function() {
+	  browser.isConnected()
+	};
+	`
+
+	ts := getSingleFileTestState(t, script, []string{}, exitcodes.DependencyUnavailable)
+	ts.Env["K6_BROWSER_WS_URL"] = wsURL
+	cmd.ExecuteWithGlobalState(ts.GlobalState)
+
+	loglines := ts.LoggerHook.Drain()
+	require.NotEmpty(t, loglines)
+	assert.Contains(t, loglines[0].Message, "error building browser on IterStart")
 }
 
 func TestBrowserInvalidInitConfig(t *testing.T) {

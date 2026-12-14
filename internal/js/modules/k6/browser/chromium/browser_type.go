@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"go.k6.io/k6/v2/errext"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext"
@@ -196,7 +197,11 @@ func (b *BrowserType) Connect(ctx, vuCtx context.Context, wsEndpoint string) (*c
 			Err:     err,
 			Timeout: browserOpts.Timeout,
 		}
-		return nil, fmt.Errorf("%w", err)
+		// The remote browser could not be reached. That is a dependency neither
+		// the script nor k6 controls, so mark it as such: whoever halts the run
+		// over this error can then avoid reporting it as a script abort. The
+		// error message is left untouched.
+		return nil, errext.WithAbortReasonIfNone(fmt.Errorf("%w", err), errext.AbortedByDependency)
 	}
 
 	return bp, nil
@@ -205,7 +210,7 @@ func (b *BrowserType) Connect(ctx, vuCtx context.Context, wsEndpoint string) (*c
 func (b *BrowserType) connect(
 	ctx, vuCtx context.Context, wsURL string, opts *common.BrowserOptions, logger *log.Logger,
 ) (*common.Browser, error) {
-	browserProc, err := b.link(ctx, wsURL, logger)
+	browserProc, cancelBrowserProc, err := b.link(ctx, wsURL, logger)
 	if browserProc == nil {
 		return nil, fmt.Errorf("connecting to browser: %w", err)
 	}
@@ -218,24 +223,34 @@ func (b *BrowserType) connect(
 		ctx, browserCtx, browserCtxCancel, browserProc, opts, logger,
 	)
 	if err != nil {
+		// Nothing owns the browser process now, so release what link started:
+		// its handleClose goroutine waits on the process context, which only
+		// cancelBrowserProc can end.
+		browserCtxCancel()
+		cancelBrowserProc(err)
+
 		return nil, fmt.Errorf("connecting to browser: %w", err)
 	}
 
 	return browser, nil
 }
 
+// link returns a browser process for the remote browser at wsURL, along with
+// the function that releases it. The caller must call that function if it does
+// not go on to hand the process to a Browser, or the goroutine watching the
+// process outlives the attempt.
 func (b *BrowserType) link(
 	ctx context.Context,
 	wsURL string, logger *log.Logger,
-) (*common.BrowserProcess, error) {
+) (*common.BrowserProcess, context.CancelCauseFunc, error) {
 	bProcCtx, bProcCtxCancel := context.WithCancelCause(ctx)
 	p, err := common.NewRemoteBrowserProcess(bProcCtx, wsURL, bProcCtxCancel, logger)
 	if err != nil {
 		bProcCtxCancel(fmt.Errorf("failed to connect to remote browser process: %w", err))
-		return nil, err //nolint:wrapcheck
+		return nil, bProcCtxCancel, err //nolint:wrapcheck
 	}
 
-	return p, nil
+	return p, bProcCtxCancel, nil
 }
 
 // Launch allocates a new Chrome browser process and returns a new Browser value,
