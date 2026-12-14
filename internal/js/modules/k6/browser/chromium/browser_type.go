@@ -193,15 +193,23 @@ func (b *BrowserType) Connect(ctx, vuCtx context.Context, wsEndpoint string) (*c
 
 	bp, err := b.connect(ctx, vuCtx, wsEndpoint, browserOpts, logger)
 	if err != nil {
+		// Only a browser that did not answer is a dependency being unavailable.
+		// Connecting also does local setup, and a failure there is not one: it
+		// must keep whatever classification it had.
+		unreachable := common.IsUnreachable(err)
+
 		err = &k6ext.UserFriendlyError{
 			Err:     err,
 			Timeout: browserOpts.Timeout,
 		}
-		// The remote browser could not be reached. That is a dependency neither
-		// the script nor k6 controls, so mark it as such: whoever halts the run
-		// over this error can then avoid reporting it as a script abort. The
-		// error message is left untouched.
-		return nil, errext.WithAbortReasonIfNone(fmt.Errorf("%w", err), errext.AbortedByDependency)
+		if unreachable {
+			// Neither the script nor k6 controls whether the remote browser
+			// answers, so whoever halts the run over this error can avoid
+			// reporting it as a script abort. The message is left untouched.
+			return nil, errext.WithAbortReasonIfNone(fmt.Errorf("%w", err), errext.AbortedByDependency)
+		}
+
+		return nil, fmt.Errorf("%w", err)
 	}
 
 	return bp, nil

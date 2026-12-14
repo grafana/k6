@@ -151,9 +151,11 @@ func (b *Browser) connect() error {
 		b.connectionOnAttachedToTarget,
 	)
 	if err != nil {
-		return fmt.Errorf("connecting to browser DevTools URL: %w", err)
+		return fmt.Errorf("connecting to browser DevTools URL: %w", AsUnreachable(err))
 	}
 
+	// Deliberately not marked as unreachable: the browser answered, and this
+	// fails on local setup such as creating the downloads directory.
 	defaultContext, err := NewBrowserContext(b.vuCtx, b, "", DefaultBrowserContextOptions(), b.logger)
 	if err != nil {
 		return fmt.Errorf("browser connect: %w", err)
@@ -256,7 +258,7 @@ func (b *Browser) initEvents() error {
 			Flatten:                new(true),
 		})
 	if err := action.Do(b.vuCtx, b.conn); err != nil {
-		return fmt.Errorf("internal error while auto-attaching to browser pages: %w", err)
+		return fmt.Errorf("internal error while auto-attaching to browser pages: %w", AsUnreachable(err))
 	}
 
 	// Target.setAutoAttach has a bug where it does not wait for new Targets being attached.
@@ -265,7 +267,7 @@ func (b *Browser) initEvents() error {
 	action2 := newCommand(target.GetTargetInfo, target.GetTargetInfoParams{})
 	_, err := action2.Result(b.vuCtx, b.conn)
 	if err != nil {
-		return fmt.Errorf("internal error while getting browser target info: %w", err)
+		return fmt.Errorf("internal error while getting browser target info: %w", AsUnreachable(err))
 	}
 
 	return nil
@@ -826,7 +828,7 @@ func (b *Browser) fetchVersion() (browserVersion, error) {
 	bv.jsVersion = result.JsVersion
 
 	if err != nil {
-		return browserVersion{}, fmt.Errorf("getting browser version information: %w", err)
+		return browserVersion{}, fmt.Errorf("getting browser version information: %w", AsUnreachable(err))
 	}
 
 	// Adjust the user agent to remove the headless part.
