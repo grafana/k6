@@ -553,3 +553,35 @@ func TestConnectionSendDoesNotMarkProtocolErrors(t *testing.T) {
 	assert.False(t, IsUnreachable(err),
 		"a browser that answers with an error is reachable; got %v", err)
 }
+
+// A reply we cannot decode came from a browser that answered, so it is not the
+// browser being unavailable. The error channel carries both kinds, which is why
+// the marking belongs at the producers rather than where it is consumed.
+func TestConnectionSendDoesNotMarkDecodingFailures(t *testing.T) {
+	t.Parallel()
+
+	server := ws.NewServer(t, ws.WithCDPHandler("/cdp",
+		func(conn *websocket.Conn, msg *cdproto.Message, _ chan cdproto.Message, _ chan struct{}) {
+			if msg.Method == "" {
+				return
+			}
+			// Answer with something that is not a CDP envelope at all. Written
+			// straight to the connection, since the harness's write channel
+			// only carries well-formed messages.
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("{"))
+		}, nil))
+
+	ctx := context.Background()
+	u, err := url.Parse(server.ServerHTTP.URL)
+	require.NoError(t, err)
+
+	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
+	require.NoError(t, err)
+
+	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
+	err = action.Do(ctx, conn)
+
+	require.Error(t, err)
+	assert.False(t, IsUnreachable(err),
+		"a reply that will not decode came from a browser that answered; got %v", err)
+}

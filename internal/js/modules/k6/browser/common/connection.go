@@ -389,7 +389,8 @@ func (c *Connection) recvLoop() {
 	for {
 		_, reader, err := c.conn.NextReader()
 		if err != nil {
-			c.handleIOError(err)
+			// Reading from the socket failed: no answer is coming.
+			c.handleIOError(AsUnreachable(err))
 			return
 		}
 
@@ -484,8 +485,15 @@ func (c *Connection) recvLoop() {
 			c.emit("", &msg)
 
 		default:
+			// msg.Error is nil whenever the browser sent something this loop
+			// could not decode: the message it failed to unmarshal is left
+			// zero-valued, so it has no id, no method and no error either.
+			detail := "none"
+			if msg.Error != nil {
+				detail = msg.Error.Message
+			}
 			c.logger.Errorf("cdp", "ignoring malformed incoming message (missing id or method): %#v (message: %s)",
-				msg, msg.Error.Message)
+				msg, detail)
 		}
 	}
 }
@@ -536,7 +544,8 @@ func (c *Connection) send(
 	case c.sendCh <- msg:
 	case err := <-c.errorCh:
 		c.logger.Debugf("Connection:send:<-c.errorCh", "wsURL:%q sid:%v, err:%v", c.wsURL, msg.SessionID, err)
-		return fmt.Errorf("sending a message to browser: %w", AsUnreachable(err))
+		// Forwarded as it came: the producer marked it if it was transport.
+		return fmt.Errorf("sending a message to browser: %w", err)
 	case code := <-c.closeCh:
 		c.logger.Debugf("Connection:send:<-c.closeCh", "wsURL:%q sid:%v, websocket code:%v", c.wsURL, msg.SessionID, code)
 		_ = c.close(code)
@@ -577,7 +586,7 @@ func (c *Connection) send(
 		return nil
 	case err := <-c.errorCh:
 		c.logger.Debugf("Connection:send:<-c.errorCh #2", "sid:%v tid:%v wsURL:%q, err:%v", msg.SessionID, tid, c.wsURL, err)
-		return AsUnreachable(err)
+		return err
 	case code := <-c.closeCh:
 		c.logger.Debugf("Connection:send:<-c.closeCh #2", "sid:%v tid:%v wsURL:%q, websocket code:%v",
 			msg.SessionID, tid, c.wsURL, code)
@@ -604,16 +613,17 @@ func (c *Connection) sendLoop() {
 		case msg := <-c.sendCh:
 			writer, err := c.conn.NextWriter(websocket.TextMessage)
 			if err != nil {
-				c.handleIOError(err)
+				c.handleIOError(AsUnreachable(err))
 				return
 			}
+			// Encoding our own message is not the browser failing to answer.
 			err = jsonv2.MarshalWrite(writer, msg, defaultJSONV2Options)
 			if err != nil {
 				c.handleIOError(err)
 				return
 			}
 			if err := writer.Close(); err != nil {
-				c.handleIOError(err)
+				c.handleIOError(AsUnreachable(err))
 				return
 			}
 		case code := <-c.closeCh:
