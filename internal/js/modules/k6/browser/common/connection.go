@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -143,6 +144,19 @@ type Connection struct {
 }
 
 // NewConnection creates a new browser.
+// isDialableWSURL reports whether wsURL is shaped like something the WebSocket
+// dialer will actually try to reach: a ws or wss URL with a host. When it is
+// not, the dial fails locally without a packet being sent, so the failure is
+// the endpoint, not the browser behind it.
+func isDialableWSURL(wsURL string) bool {
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return false
+	}
+
+	return (u.Scheme == "ws" || u.Scheme == "wss") && u.Host != ""
+}
+
 func NewConnection(
 	ctx context.Context,
 	wsURL string,
@@ -169,7 +183,14 @@ func NewConnection(
 	}
 	if connErr != nil {
 		cancelCtx(fmt.Errorf("failed to dial websocket at %s: %w", wsURL, connErr))
-		return nil, connErr
+		if !isDialableWSURL(wsURL) {
+			// The dialer rejected the endpoint without reaching anything, so
+			// this says nothing about whether a browser is there. Returning it
+			// unmarked keeps a mistyped endpoint classified as what it is.
+			return nil, connErr
+		}
+
+		return nil, AsUnreachable(connErr)
 	}
 
 	c := Connection{
@@ -515,11 +536,11 @@ func (c *Connection) send(
 	case c.sendCh <- msg:
 	case err := <-c.errorCh:
 		c.logger.Debugf("Connection:send:<-c.errorCh", "wsURL:%q sid:%v, err:%v", c.wsURL, msg.SessionID, err)
-		return fmt.Errorf("sending a message to browser: %w", err)
+		return fmt.Errorf("sending a message to browser: %w", AsUnreachable(err))
 	case code := <-c.closeCh:
 		c.logger.Debugf("Connection:send:<-c.closeCh", "wsURL:%q sid:%v, websocket code:%v", c.wsURL, msg.SessionID, code)
 		_ = c.close(code)
-		return fmt.Errorf("closing communication with browser: %w", &websocket.CloseError{Code: code})
+		return fmt.Errorf("closing communication with browser: %w", AsUnreachable(&websocket.CloseError{Code: code}))
 	case <-ctx.Done():
 		c.logger.Debugf("Connection:send:<-ctx.Done", "wsURL:%q sid:%v err:%v", c.wsURL, msg.SessionID, ContextErr(ctx))
 		return nil
@@ -544,7 +565,9 @@ func (c *Connection) send(
 		switch {
 		case msg == nil:
 			c.logger.Debugf("Connection:send", "wsURL:%q, err:ErrChannelClosed", c.wsURL)
-			return ErrChannelClosed
+			return AsUnreachable(ErrChannelClosed)
+		// Deliberately not marked as unreachable: the browser answered, it just
+		// answered with an error, and a decoding failure is ours either way.
 		case msg.Error != nil:
 			c.logger.Debugf("Connection:send", "sid:%v tid:%v wsURL:%q, msg err:%v", sid, tid, c.wsURL, msg.Error)
 			return msg.Error
@@ -554,12 +577,12 @@ func (c *Connection) send(
 		return nil
 	case err := <-c.errorCh:
 		c.logger.Debugf("Connection:send:<-c.errorCh #2", "sid:%v tid:%v wsURL:%q, err:%v", msg.SessionID, tid, c.wsURL, err)
-		return err
+		return AsUnreachable(err)
 	case code := <-c.closeCh:
 		c.logger.Debugf("Connection:send:<-c.closeCh #2", "sid:%v tid:%v wsURL:%q, websocket code:%v",
 			msg.SessionID, tid, c.wsURL, code)
 		_ = c.close(code)
-		return &websocket.CloseError{Code: code}
+		return AsUnreachable(&websocket.CloseError{Code: code})
 	case <-c.done:
 		c.logger.Debugf("Connection:send:<-c.done #2", "sid:%v tid:%v wsURL:%q", msg.SessionID, tid, c.wsURL)
 	case <-ctx.Done():

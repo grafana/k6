@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"sync"
 	"testing"
@@ -466,4 +467,89 @@ func TestConnectionCreateSession(t *testing.T) {
 			}, cmdsReceived)
 		}
 	})
+}
+
+// Connecting fails for two unrelated reasons that must not be confused: the
+// browser was not reachable, or the endpoint was never dialable in the first
+// place. Only the former says anything about a dependency being unavailable.
+func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
+	t.Parallel()
+
+	// Take a port and hand it straight back, so connecting to it is refused.
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	refused := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
+	require.NoError(t, l.Close())
+
+	tests := []struct {
+		name            string
+		wsURL           string
+		wantUnreachable bool
+	}{
+		{
+			name:            "connection refused",
+			wsURL:           refused,
+			wantUnreachable: true,
+		},
+		{
+			// The dialer rejects these locally, without a packet being sent.
+			name:            "wrong scheme",
+			wsURL:           "http://localhost:9222",
+			wantUnreachable: false,
+		},
+		{
+			name:            "no host",
+			wsURL:           "ws://",
+			wantUnreachable: false,
+		},
+		{
+			name:            "not a URL at all",
+			wsURL:           "://nonsense",
+			wantUnreachable: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := NewConnection(context.Background(), tt.wsURL, log.NewNullLogger(), nil)
+			require.Error(t, err)
+			require.Nil(t, conn)
+
+			assert.Equal(t, tt.wantUnreachable, IsUnreachable(err))
+		})
+	}
+}
+
+// A browser that answers a command with an error is reachable: it answered. Only
+// a failure to get any answer at all is the browser being unavailable.
+func TestConnectionSendDoesNotMarkProtocolErrors(t *testing.T) {
+	t.Parallel()
+
+	server := ws.NewServer(t, ws.WithCDPHandler("/cdp",
+		func(_ *websocket.Conn, msg *cdproto.Message, writeCh chan cdproto.Message, _ chan struct{}) {
+			if msg.Method == "" {
+				return
+			}
+			writeCh <- cdproto.Message{
+				ID:        msg.ID,
+				SessionID: msg.SessionID,
+				Error:     &cdproto.Error{Code: -32000, Message: "Not allowed"},
+			}
+		}, nil))
+
+	ctx := context.Background()
+	u, err := url.Parse(server.ServerHTTP.URL)
+	require.NoError(t, err)
+
+	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
+	require.NoError(t, err)
+
+	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
+	err = action.Do(ctx, conn)
+
+	require.Error(t, err)
+	assert.False(t, IsUnreachable(err),
+		"a browser that answers with an error is reachable; got %v", err)
 }

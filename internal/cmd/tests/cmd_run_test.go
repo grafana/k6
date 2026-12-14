@@ -2519,49 +2519,79 @@ func TestBrowserPermissions(t *testing.T) {
 	}
 }
 
-// TestBrowserRemoteUnreachableAbortsAsDependency locks in the exit code k6
-// reports when the remote browser it was told to use cannot be reached. The
-// run still aborts, as it always has: every later iteration would fail the
-// same way. What must not happen is reporting it as a script abort (108),
-// which tells users execution.test.abort() was called when it was not.
-func TestBrowserRemoteUnreachableAbortsAsDependency(t *testing.T) {
+// TestBrowserRemoteEndpointExitCodes locks in how k6 classifies a remote
+// browser it cannot use. Either way the run aborts, as it always has: every
+// later iteration would fail the same way. What must not happen is calling
+// both of these the same thing — an unreachable browser is nobody's fault, a
+// mistyped endpoint is configuration, and reporting either as a script abort
+// tells users execution.test.abort() was called when it was not.
+func TestBrowserRemoteEndpointExitCodes(t *testing.T) {
 	t.Parallel()
 
 	// Take a port and hand it straight back, so connecting to it is refused
 	// rather than left hanging.
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	wsURL := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
+	unreachable := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
 	require.NoError(t, l.Close())
 
-	script := `
-	import { browser } from 'k6/browser';
-
-	export const options = {
-		scenarios: {
-			browser: {
-				executor: 'shared-iterations',
-				options: {
-					browser: {
-						type: 'chromium',
-					},
-				},
-			},
+	tests := []struct {
+		name     string
+		wsURL    string
+		wantCode exitcodes.ExitCode
+		wantLog  string
+	}{
+		{
+			name:     "unreachable browser is a dependency failure",
+			wsURL:    unreachable,
+			wantCode: exitcodes.DependencyUnavailable,
+			wantLog:  "connecting to browser DevTools URL",
+		},
+		{
+			// The dialer rejects this without sending a packet, so it says
+			// nothing about whether a browser is there.
+			name:     "malformed endpoint keeps its previous classification",
+			wsURL:    "http://localhost:9222",
+			wantCode: exitcodes.ScriptAborted,
+			wantLog:  "malformed ws or wss URL",
 		},
 	}
 
-	export default function() {
-	  browser.isConnected()
-	};
-	`
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	ts := getSingleFileTestState(t, script, []string{}, exitcodes.DependencyUnavailable)
-	ts.Env["K6_BROWSER_WS_URL"] = wsURL
-	cmd.ExecuteWithGlobalState(ts.GlobalState)
+			script := `
+			import { browser } from 'k6/browser';
 
-	loglines := ts.LoggerHook.Drain()
-	require.NotEmpty(t, loglines)
-	assert.Contains(t, loglines[0].Message, "error building browser on IterStart")
+			export const options = {
+				scenarios: {
+					browser: {
+						executor: 'shared-iterations',
+						options: {
+							browser: {
+								type: 'chromium',
+							},
+						},
+					},
+				},
+			}
+
+			export default function() {
+			  browser.isConnected()
+			};
+			`
+
+			ts := getSingleFileTestState(t, script, []string{}, tt.wantCode)
+			ts.Env["K6_BROWSER_WS_URL"] = tt.wsURL
+			cmd.ExecuteWithGlobalState(ts.GlobalState)
+
+			loglines := ts.LoggerHook.Drain()
+			require.NotEmpty(t, loglines)
+			assert.Contains(t, loglines[0].Message, "error building browser on IterStart")
+			assert.Contains(t, loglines[0].Message, tt.wantLog)
+		})
+	}
 }
 
 func TestBrowserInvalidInitConfig(t *testing.T) {
