@@ -15,6 +15,15 @@ const (
 	AbortedByScriptAbort
 	AbortedByTimeout
 	AbortedByOutput
+	// AbortedByDependency means k6 stopped because something it depends on, and
+	// does not control, was unavailable: a remote browser that cannot be
+	// reached, for example.
+	//
+	// It is deliberately not called "aborted by the system". k6 is not in a
+	// position to know whose system failed, only that a dependency did not
+	// answer; classifying that as infrastructure, or not, belongs to whatever
+	// consumes the reason.
+	AbortedByDependency
 )
 
 // HasAbortReason is a wrapper around an error with an attached abort reason.
