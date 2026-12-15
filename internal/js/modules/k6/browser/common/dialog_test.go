@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/chromedp/cdproto/cdp"
 	cdppage "github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 	"github.com/stretchr/testify/assert"
@@ -53,7 +52,7 @@ func newTestDialog(ctx context.Context, ms *mockSession, opts ...func(*cdppage.E
 	for _, o := range opts {
 		o(event)
 	}
-	return newDialog(cdp.WithExecutor(ctx, ms), ms, nil, event)
+	return newDialog(ctx, ms, nil, event)
 }
 
 func TestDialogType(t *testing.T) {
@@ -204,7 +203,7 @@ func TestDialogPage(t *testing.T) {
 	ms := newMockSession(ctx)
 	p := &Page{}
 	event := &cdppage.EventJavascriptDialogOpening{Type: cdppage.DialogTypeAlert}
-	d := newDialog(cdp.WithExecutor(ctx, ms), ms, p, event)
+	d := newDialog(ctx, ms, p, event)
 	assert.Same(t, p, d.Page())
 }
 

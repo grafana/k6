@@ -20,7 +20,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace/embedded"
 	"go.opentelemetry.io/otel/trace/internal/telemetry"
 )
@@ -61,13 +61,15 @@ func (t autoTracer) Start(ctx context.Context, name string, opts ...SpanStartOpt
 	sampled := true
 	span := new(autoSpan)
 
+	ctx = ContextWithSpan(ctx, span)
+	// eBPF may use this context's pointer for correlation,
+	// keep it in the span to avoid it being garbage collected.
+	span.hookCtx = ctx
 	// Ask eBPF for sampling decision and span context info.
 	t.start(ctx, span, &psc, &sampled, &sc)
 
 	span.sampled.Store(sampled)
 	span.spanContext = sc
-
-	ctx = ContextWithSpan(ctx, span)
 
 	if sampled {
 		// Only build traces if sampled.
@@ -171,6 +173,8 @@ type autoSpan struct {
 	mu     sync.Mutex
 	traces *telemetry.Traces
 	span   *telemetry.Span
+
+	hookCtx context.Context
 }
 
 func (s *autoSpan) SpanContext() SpanContext {
@@ -372,7 +376,7 @@ func convAttrValue(value attribute.Value) telemetry.Value {
 	return telemetry.Value{}
 }
 
-// truncate returns a truncated version of s such that it contains less than
+// truncate returns a truncated version of s such that it contains at most
 // the limit number of characters. Truncation is applied by returning the limit
 // number of valid characters contained in s.
 //
@@ -381,7 +385,7 @@ func convAttrValue(value attribute.Value) telemetry.Value {
 // UTF-8 is supported. When truncating, all invalid characters are dropped
 // before applying truncation.
 //
-// If s already contains less than the limit number of bytes, it is returned
+// If s already contains at most the limit number of bytes, it is returned
 // unchanged. No invalid characters are removed.
 func truncate(limit int, s string) string {
 	// This prioritize performance in the following order based on the most
@@ -407,6 +411,10 @@ func truncate(limit int, s string) string {
 			continue
 		}
 
+		// A zero limit also truncates a leading invalid byte or U+FFFD.
+		if limit == 0 {
+			return ""
+		}
 		_, size := utf8.DecodeRuneInString(s[i:])
 		if size == 1 {
 			// Invalid encoding.
@@ -414,6 +422,12 @@ func truncate(limit int, s string) string {
 			_, _ = b.WriteString(s[:i])
 			s = s[i:]
 			break
+		}
+
+		// A valid U+FFFD still consumes one character of the limit.
+		count++
+		if count > limit {
+			return s[:i]
 		}
 	}
 

@@ -20,16 +20,123 @@ type sumValue[N int64 | float64] struct {
 	dropExemplars bool
 }
 
-type sumValueMap[N int64 | float64] struct {
-	newRes func(attribute.Set) FilteredExemplarReservoir[N]
-	values limitedSyncMap[*sumValue[N]]
+// newDeltaSum returns an aggregator that summarizes a set of measurements as
+// their arithmetic sum. Each sum is scoped by attributes and the aggregation
+// cycle the measurements were made in.
+func newDeltaSum[N int64 | float64](
+	monotonic bool,
+	limit int,
+	r func(attribute.Set) FilteredExemplarReservoir[N],
+) *deltaSum[N] {
+	newVal := func(attr attribute.Set) *sumValue[N] {
+		res := r(attr)
+		_, isDrop := res.(*dropRes[N])
+		return &sumValue[N]{
+			res:           res,
+			attrs:         attr,
+			dropExemplars: isDrop,
+			// delta aggregators ignore val.startTime, so we leave it zero to save a clock fetch.
+		}
+	}
+	resetFunc := func(v *sumValue[N]) {
+		v.n.reset()
+	}
+	s := &deltaSum[N]{
+		monotonic: monotonic,
+		start:     now(),
+		newRes:    r,
+	}
+	s.vals.init(limit, newVal, resetFunc)
+	return s
 }
 
-func (s *sumValueMap[N]) measure(
-	ctx context.Context,
-	value N,
-	lazy lazyFilteredAttributes,
-) {
+// deltaSum is the storage for sums which resets every collection interval.
+type deltaSum[N int64 | float64] struct {
+	monotonic bool
+	start     time.Time
+
+	vals   hotColdMap[*sumValue[N]]
+	newRes func(attribute.Set) FilteredExemplarReservoir[N]
+}
+
+func (s *deltaSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
+	hotIdx := s.vals.start()
+	defer s.vals.done(hotIdx)
+
+	sv := s.vals.hot(hotIdx).LoadOrStoreAttr(lazy)
+	sv.n.add(value)
+	if !sv.dropExemplars {
+		sv.res.Offer(ctx, value, lazy)
+	}
+}
+
+func (s *deltaSum[N]) collect(
+	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
+) int {
+	t := now()
+
+	// If *dest is not a metricdata.Sum, memory reuse is missed. In that case,
+	// use the zero-value sData and hope for better alignment next cycle.
+	sData, _ := (*dest).(metricdata.Sum[N])
+	sData.Temporality = metricdata.DeltaTemporality
+	sData.IsMonotonic = s.monotonic
+
+	// delta always clears values on collection
+	readIdx := s.vals.swapHotAndWait()
+	// The len will not change while we iterate over values, since we waited
+	// for all writes to finish to the cold values and len.
+	n := s.vals.Len(readIdx)
+	dPts := reset(sData.DataPoints, n, n)
+
+	var i int
+	s.vals.Range(readIdx, func(_, value any) bool {
+		val := value.(*sumValue[N])
+		collectExemplarsAfter[N](&dPts[i].Exemplars, s.start, val.res.Collect)
+		dPts[i].Attributes = val.attrs
+		dPts[i].StartTime = s.start
+		dPts[i].Time = t
+		dPts[i].Value = val.n.load()
+		i++
+		return true
+	})
+	// Unused attribute sets do not report.
+	s.vals.Clear(readIdx)
+
+	// The delta collection cycle resets.
+	s.start = t
+
+	sData.DataPoints = dPts[:i]
+	*dest = sData
+
+	return i
+}
+
+// newCumulativeSum returns an aggregator that summarizes a set of measurements
+// as their arithmetic sum. Each sum is scoped by attributes and the
+// aggregation cycle the measurements were made in.
+func newCumulativeSum[N int64 | float64](
+	monotonic bool,
+	limit int,
+	r func(attribute.Set) FilteredExemplarReservoir[N],
+) *cumulativeSum[N] {
+	return &cumulativeSum[N]{
+		monotonic: monotonic,
+		start:     now(),
+		values:    limitedSyncMap[*sumValue[N]]{aggLimit: limit},
+		newRes:    r,
+	}
+}
+
+// cumulativeSum is the storage for sums which never reset.
+type cumulativeSum[N int64 | float64] struct {
+	monotonic bool
+	start     time.Time
+
+	values limitedSyncMap[*sumValue[N]]
+	newRes func(attribute.Set) FilteredExemplarReservoir[N]
+}
+
+func (s *cumulativeSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
 	sv := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *sumValue[N] {
 		r := s.newRes(attr)
 		_, isDrop := r.(*dropRes[N])
@@ -47,110 +154,6 @@ func (s *sumValueMap[N]) measure(
 	if !sv.dropExemplars {
 		sv.res.Offer(ctx, value, lazy)
 	}
-}
-
-// newDeltaSum returns an aggregator that summarizes a set of measurements as
-// their arithmetic sum. Each sum is scoped by attributes and the aggregation
-// cycle the measurements were made in.
-func newDeltaSum[N int64 | float64](
-	monotonic bool,
-	limit int,
-	r func(attribute.Set) FilteredExemplarReservoir[N],
-) *deltaSum[N] {
-	return &deltaSum[N]{
-		monotonic: monotonic,
-		start:     now(),
-		hotColdValMap: [2]sumValueMap[N]{
-			{
-				newRes: r,
-				values: limitedSyncMap[*sumValue[N]]{aggLimit: limit},
-			},
-			{
-				newRes: r,
-				values: limitedSyncMap[*sumValue[N]]{aggLimit: limit},
-			},
-		},
-	}
-}
-
-// deltaSum is the storage for sums which resets every collection interval.
-type deltaSum[N int64 | float64] struct {
-	monotonic bool
-	start     time.Time
-
-	hcwg          hotColdWaitGroup
-	hotColdValMap [2]sumValueMap[N]
-}
-
-func (s *deltaSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
-	hotIdx := s.hcwg.start()
-	defer s.hcwg.done(hotIdx)
-	s.hotColdValMap[hotIdx].measure(ctx, value, lazy)
-}
-
-func (s *deltaSum[N]) collect(
-	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
-) int {
-	t := now()
-
-	// If *dest is not a metricdata.Sum, memory reuse is missed. In that case,
-	// use the zero-value sData and hope for better alignment next cycle.
-	sData, _ := (*dest).(metricdata.Sum[N])
-	sData.Temporality = metricdata.DeltaTemporality
-	sData.IsMonotonic = s.monotonic
-
-	// delta always clears values on collection
-	readIdx := s.hcwg.swapHotAndWait()
-	// The len will not change while we iterate over values, since we waited
-	// for all writes to finish to the cold values and len.
-	n := s.hotColdValMap[readIdx].values.Len()
-	dPts := reset(sData.DataPoints, n, n)
-
-	var i int
-	s.hotColdValMap[readIdx].values.Range(func(_, value any) bool {
-		val := value.(*sumValue[N])
-		collectExemplars(&dPts[i].Exemplars, val.res.Collect)
-		dPts[i].Attributes = val.attrs
-		dPts[i].StartTime = s.start
-		dPts[i].Time = t
-		dPts[i].Value = val.n.load()
-		i++
-		return true
-	})
-	s.hotColdValMap[readIdx].values.Clear()
-	// The delta collection cycle resets.
-	s.start = t
-
-	sData.DataPoints = dPts
-	*dest = sData
-
-	return i
-}
-
-// newCumulativeSum returns an aggregator that summarizes a set of measurements
-// as their arithmetic sum. Each sum is scoped by attributes and the
-// aggregation cycle the measurements were made in.
-func newCumulativeSum[N int64 | float64](
-	monotonic bool,
-	limit int,
-	r func(attribute.Set) FilteredExemplarReservoir[N],
-) *cumulativeSum[N] {
-	return &cumulativeSum[N]{
-		monotonic: monotonic,
-		start:     now(),
-		sumValueMap: sumValueMap[N]{
-			newRes: r,
-			values: limitedSyncMap[*sumValue[N]]{aggLimit: limit},
-		},
-	}
-}
-
-// deltaSum is the storage for sums which never reset.
-type cumulativeSum[N int64 | float64] struct {
-	monotonic bool
-	start     time.Time
-
-	sumValueMap[N]
 }
 
 func (s *cumulativeSum[N]) collect(
@@ -184,7 +187,7 @@ func (s *cumulativeSum[N]) collect(
 			Time:       t,
 			Value:      val.n.load(),
 		}
-		collectExemplars(&newPt.Exemplars, val.res.Collect)
+		collectExemplars[N](&newPt.Exemplars, val.res.Collect)
 		dPts = append(dPts, newPt)
 		// TODO (#3006): This will use an unbounded amount of memory if there
 		// are unbounded number of attribute sets being aggregated. Attribute
@@ -208,8 +211,10 @@ func newPrecomputedSum[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *precomputedSum[N] {
+	ds := newDeltaSum[N](monotonic, limit, r)
 	return &precomputedSum[N]{
-		deltaSum: newDeltaSum(monotonic, limit, r),
+		deltaSum:    ds,
+		lastCollect: ds.start,
 	}
 }
 
@@ -217,7 +222,10 @@ func newPrecomputedSum[N int64 | float64](
 type precomputedSum[N int64 | float64] struct {
 	*deltaSum[N]
 
-	reported map[any]N
+	reported       map[any]N
+	startTimes     map[any]time.Time
+	nextStartTimes map[any]time.Time
+	lastCollect    time.Time
 }
 
 func (s *precomputedSum[N]) delta(
@@ -233,19 +241,19 @@ func (s *precomputedSum[N]) delta(
 	sData.IsMonotonic = s.monotonic
 
 	// delta always clears values on collection
-	readIdx := s.hcwg.swapHotAndWait()
+	readIdx := s.vals.swapHotAndWait()
 	// The len will not change while we iterate over values, since we waited
 	// for all writes to finish to the cold values and len.
-	n := s.hotColdValMap[readIdx].values.Len()
+	n := s.vals.Len(readIdx)
 	dPts := reset(sData.DataPoints, n, n)
 
 	var i int
-	s.hotColdValMap[readIdx].values.Range(func(key, value any) bool {
+	s.vals.Range(readIdx, func(key, value any) bool {
 		val := value.(*sumValue[N])
 		n := val.n.load()
 
 		delta := n - s.reported[key]
-		collectExemplars(&dPts[i].Exemplars, val.res.Collect)
+		collectExemplarsAfter[N](&dPts[i].Exemplars, s.start, val.res.Collect)
 		dPts[i].Attributes = val.attrs
 		dPts[i].StartTime = s.start
 		dPts[i].Time = t
@@ -254,12 +262,13 @@ func (s *precomputedSum[N]) delta(
 		i++
 		return true
 	})
-	s.hotColdValMap[readIdx].values.Clear()
+	// Unused attribute sets do not report.
+	s.vals.Clear(readIdx)
 	s.reported = newReported
 	// The delta collection cycle resets.
 	s.start = t
 
-	sData.DataPoints = dPts
+	sData.DataPoints = dPts[:i]
 	*dest = sData
 
 	return i
@@ -277,26 +286,49 @@ func (s *precomputedSum[N]) cumulative(
 	sData.IsMonotonic = s.monotonic
 
 	// cumulative precomputed always clears values on collection
-	readIdx := s.hcwg.swapHotAndWait()
+	readIdx := s.vals.swapHotAndWait()
 	// The len will not change while we iterate over values, since we waited
 	// for all writes to finish to the cold values and len.
-	n := s.hotColdValMap[readIdx].values.Len()
+	n := s.vals.Len(readIdx)
 	dPts := reset(sData.DataPoints, n, n)
 
+	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+	if perSeriesStartTimeEnabled {
+		if s.nextStartTimes == nil && n > 0 {
+			s.nextStartTimes = make(map[any]time.Time, n)
+		} else {
+			clear(s.nextStartTimes)
+		}
+	}
+
 	var i int
-	s.hotColdValMap[readIdx].values.Range(func(_, value any) bool {
+	s.vals.Range(readIdx, func(key, value any) bool {
 		val := value.(*sumValue[N])
-		collectExemplars(&dPts[i].Exemplars, val.res.Collect)
+		startTime := s.start
+		if perSeriesStartTimeEnabled {
+			var ok bool
+			if startTime, ok = s.startTimes[key]; !ok {
+				startTime = s.start
+			}
+			s.nextStartTimes[key] = startTime
+		}
+		collectExemplarsAfter[N](&dPts[i].Exemplars, s.lastCollect, val.res.Collect)
 		dPts[i].Attributes = val.attrs
-		dPts[i].StartTime = s.start
+		dPts[i].StartTime = startTime
 		dPts[i].Time = t
 		dPts[i].Value = val.n.load()
 		i++
 		return true
 	})
-	s.hotColdValMap[readIdx].values.Clear()
+	// Unused attribute sets do not report.
+	s.vals.Clear(readIdx)
+	if perSeriesStartTimeEnabled {
+		s.startTimes, s.nextStartTimes = s.nextStartTimes, s.startTimes
+		s.start = t
+	}
+	s.lastCollect = t
 
-	sData.DataPoints = dPts
+	sData.DataPoints = dPts[:i]
 	*dest = sData
 
 	return i

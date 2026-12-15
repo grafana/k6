@@ -190,7 +190,7 @@ type ExponentialHistogramDataPoint[N int64 | float64] struct {
 type ExponentialBucket struct {
 	// Offset is the bucket index of the first entry in the Counts slice.
 	Offset int32
-	// Counts is an slice where Counts[i] carries the count of the bucket at
+	// Counts is a slice where Counts[i] carries the count of the bucket at
 	// index (Offset+i). Counts[i] is the count of values greater than
 	// base^(Offset+i) and less than or equal to base^(Offset+i+1).
 	Counts []uint64
@@ -236,12 +236,15 @@ type Exemplar[N int64 | float64] struct {
 	Time time.Time
 	// Value is the measured value.
 	Value N
-	// SpanID is the ID of the span that was active during the measurement. If
-	// no span was active or the span was not sampled this will be empty.
+	// SpanID is the ID of the span that was active during the measurement.
+	// It is empty if the span context captured with the measurement has no
+	// span ID. It is not cleared for unsampled spans; the exemplar filter
+	// determines which measurements are offered.
 	SpanID []byte `json:",omitempty"`
 	// TraceID is the ID of the trace the active span belonged to during the
-	// measurement. If no span was active or the span was not sampled this will
-	// be empty.
+	// measurement. It is empty if the span context captured with the
+	// measurement has no trace ID. It is not cleared for unsampled spans; the
+	// exemplar filter determines which measurements are offered.
 	TraceID []byte `json:",omitempty"`
 }
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/chromedp/cdproto/cdp"
 	cdppage "github.com/chromedp/cdproto/page"
 )
 
@@ -93,11 +92,11 @@ func (d *Dialog) handle(accept bool, promptText []string) error {
 	if d.handled {
 		return ErrDialogAlreadyHandled
 	}
-	action := cdppage.HandleJavaScriptDialog(accept)
+	params := cdppage.HandleJavaScriptDialogParams{Accept: accept}
 	if len(promptText) > 0 {
-		action = action.WithPromptText(promptText[0])
+		params.PromptText = promptText[0]
 	}
-	err := action.Do(cdp.WithExecutor(d.ctx, d.session))
+	err := newCommand(cdppage.HandleJavaScriptDialog, params).Do(d.ctx, d.session)
 	if err == nil {
 		d.handled = true
 	}
