@@ -39,7 +39,10 @@ const (
 	// maxCompressedBlockSize is the biggest allowed compressed block size (128KB)
 	maxCompressedBlockSize = 128 << 10
 
-	compressedBlockOverAlloc    = 16
+	// compressedBlockOverAlloc is the slack past the logical end that the
+	// assembly's extended copies may read and write. It must match the
+	// constant of the same name in _generate/gen.go.
+	compressedBlockOverAlloc    = 32
 	maxCompressedBlockSizeAlloc = 128<<10 + compressedBlockOverAlloc
 
 	// Maximum possible block size (all Raw+Uncompressed).
@@ -490,6 +493,9 @@ func (b *blockDec) decodeCompressed(hist *history) error {
 		return err
 	}
 	if hist.decoders.nSeqs == 0 {
+		if hist.decoders.limitToCap && len(hist.decoders.literals) > hist.decoders.outputLimit {
+			return ErrDecoderSizeExceeded
+		}
 		b.dst = append(b.dst, hist.decoders.literals...)
 		hist.decoders.consumeSyncLen(len(hist.decoders.literals))
 		return nil
@@ -505,7 +511,10 @@ func (b *blockDec) decodeCompressed(hist *history) error {
 		if err := b.decodeSequences(hist); err != nil {
 			return err
 		}
-		err = hist.decoders.executeSimple(b.sequence, h)
+		if hist.decoders.limitToCap && hist.decoders.seqSize > hist.decoders.outputLimit {
+			return ErrDecoderSizeExceeded
+		}
+		err = hist.decoders.executeSimple(b.sequence, h, hist.decoders.windowSize)
 	} else {
 		err = hist.decoders.decodeSync(h)
 	}
