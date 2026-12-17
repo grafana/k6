@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,9 +49,15 @@ type SpoolFilePersister struct {
 	logger logrus.FieldLogger
 	now    func() time.Time
 
-	mu     sync.Mutex
-	runDir string
-	n      int
+	// n is the number given to the last screenshot of the run.
+	n atomic.Int64
+
+	runDirMu sync.Mutex
+	runDir   string
+
+	// manifestMu keeps manifest lines whole when screenshots are saved
+	// at the same time.
+	manifestMu sync.Mutex
 }
 
 // NewSpoolFilePersister creates a SpoolFilePersister that saves into dir.
@@ -65,19 +72,16 @@ func NewSpoolFilePersister(dir string, logger logrus.FieldLogger) *SpoolFilePers
 
 // Persist saves data as the next screenshot of the run, lists it in the
 // manifest and logs its marker.
+//
+// Each call gets its own number. Screenshots saved at the same time may be
+// listed out of order, and a screenshot that fails to save leaves a gap.
 func (s *SpoolFilePersister) Persist(_ context.Context, path string, data io.Reader) error {
-	// Screenshots are saved one at a time so numbers are given out in the
-	// order the screenshots are listed, with no gaps.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	n := int(s.n.Add(1))
 	capturedAt := s.now()
-	n := s.n + 1
 	if err := s.save(n, path, capturedAt, data); err != nil {
 		s.logFailure(err)
 		return nil
 	}
-	s.n = n
 
 	s.logger.Info("screenshot:" + strconv.Itoa(n))
 
@@ -118,7 +122,7 @@ func (s *SpoolFilePersister) save(n int, path string, capturedAt time.Time, data
 		_ = os.Remove(file) //nolint:forbidigo
 		return fmt.Errorf("encoding manifest entry: %w", err)
 	}
-	if err := appendLine(filepath.Join(runDir, spoolManifestName), line); err != nil {
+	if err := s.appendManifestLine(runDir, line); err != nil {
 		// An unlisted file is ignored by readers of the manifest, but
 		// don't leave it behind.
 		_ = os.Remove(file) //nolint:forbidigo
@@ -131,6 +135,9 @@ func (s *SpoolFilePersister) save(n int, path string, capturedAt time.Time, data
 // ensureRunDir creates the folder for this run on the first call. The name
 // starts with the time so that folders sort in the order runs started.
 func (s *SpoolFilePersister) ensureRunDir(now time.Time) (string, error) {
+	s.runDirMu.Lock()
+	defer s.runDirMu.Unlock()
+
 	if s.runDir != "" {
 		return s.runDir, nil
 	}
@@ -163,7 +170,11 @@ func writeNewFile(name string, data []byte) (err error) {
 	return err
 }
 
-func appendLine(name string, line []byte) (err error) {
+func (s *SpoolFilePersister) appendManifestLine(runDir string, line []byte) (err error) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+
+	name := filepath.Join(runDir, spoolManifestName)
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600) //nolint:forbidigo,gosec
 	if err != nil {
 		return err
@@ -174,7 +185,6 @@ func appendLine(name string, line []byte) (err error) {
 		}
 	}()
 
-	// One write per line, so a reader never sees two entries interleaved.
 	_, err = f.Write(append(line, '\n'))
 	return err
 }

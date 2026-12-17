@@ -123,49 +123,79 @@ func TestSpoolFilePersister_ConcurrentPersist(t *testing.T) {
 	assert.Len(t, messagesAt(hook, logrus.InfoLevel), calls)
 }
 
-func TestSpoolFilePersister_DirIsFile(t *testing.T) {
+func TestSpoolFilePersister_SaveFails(t *testing.T) {
 	t.Parallel()
 
-	dir := filepath.Join(t.TempDir(), "screenshots")
-	require.NoError(t, os.WriteFile(dir, nil, 0o600)) //nolint:forbidigo
+	tests := []struct {
+		name      string
+		dirIsFile bool
+		data      string
+		wantLevel logrus.Level
+		wantMsgs  []string
+	}{
+		{
+			name:      "dir_is_a_file",
+			dirIsFile: true,
+			data:      testPNG,
+			wantLevel: logrus.WarnLevel,
+			wantMsgs:  []string{"K6_BROWSER_SCREENSHOTS_DIR", "set it to a directory"},
+		},
+		{
+			name:      "unknown_format",
+			data:      "not an image",
+			wantLevel: logrus.ErrorLevel,
+			wantMsgs:  []string{"internal error saving screenshot", "please report this"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	logger, hook := newTestLogger()
-	p := NewSpoolFilePersister(dir, logger)
+			dir := filepath.Join(t.TempDir(), "screenshots")
+			if tt.dirIsFile {
+				require.NoError(t, os.WriteFile(dir, nil, 0o600)) //nolint:forbidigo
+			}
 
-	err := p.Persist(context.Background(), "a.png", strings.NewReader(testPNG))
-	require.NoError(t, err, "a failed save must not fail the screenshot")
+			logger, hook := newTestLogger()
+			p := NewSpoolFilePersister(dir, logger)
 
-	assert.Empty(t, messagesAt(hook, logrus.InfoLevel), "no marker for a screenshot that wasn't saved")
-	assert.Empty(t, messagesAt(hook, logrus.ErrorLevel))
-	warnings := messagesAt(hook, logrus.WarnLevel)
-	require.Len(t, warnings, 1)
-	assert.Contains(t, warnings[0], "K6_BROWSER_SCREENSHOTS_DIR")
-	assert.Contains(t, warnings[0], "set it to a directory")
+			err := p.Persist(context.Background(), "a.png", strings.NewReader(tt.data))
+			require.NoError(t, err, "a failed save must not fail the screenshot")
+
+			for _, level := range []logrus.Level{logrus.InfoLevel, logrus.WarnLevel, logrus.ErrorLevel} {
+				msgs := messagesAt(hook, level)
+				if level != tt.wantLevel {
+					assert.Empty(t, msgs, "unexpected %s logs; no marker is logged for a screenshot that wasn't saved", level)
+					continue
+				}
+				require.Len(t, msgs, 1)
+				for _, want := range tt.wantMsgs {
+					assert.Contains(t, msgs[0], want)
+				}
+			}
+
+			if !tt.dirIsFile {
+				assert.NoDirExists(t, dir, "nothing is written for a screenshot that wasn't saved")
+			}
+		})
+	}
 }
 
-func TestSpoolFilePersister_UnknownFormat(t *testing.T) {
+func TestSpoolFilePersister_GapAfterFailedSave(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	logger, hook := newTestLogger()
 	p := NewSpoolFilePersister(dir, logger)
 
-	err := p.Persist(context.Background(), "a.png", strings.NewReader("not an image"))
-	require.NoError(t, err, "a failed save must not fail the screenshot")
+	require.NoError(t, p.Persist(context.Background(), "a.png", strings.NewReader("not an image")))
+	require.NoError(t, p.Persist(context.Background(), "b.png", strings.NewReader(testPNG)))
 
-	assert.Empty(t, messagesAt(hook, logrus.InfoLevel))
-	assert.Empty(t, messagesAt(hook, logrus.WarnLevel))
-	errs := messagesAt(hook, logrus.ErrorLevel)
-	require.Len(t, errs, 1)
-	assert.Contains(t, errs[0], "internal error saving screenshot")
-	assert.Contains(t, errs[0], "please report this")
-
-	// Nothing is listed for a screenshot that wasn't saved.
-	entries, err := os.ReadDir(dir) //nolint:forbidigo
-	require.NoError(t, err)
-	for _, e := range entries {
-		assert.Empty(t, readManifest(t, filepath.Join(dir, e.Name())))
-	}
+	entries := readManifest(t, onlyRunDir(t, dir))
+	require.Len(t, entries, 1)
+	assert.Equal(t, 2, entries[0].N, "a failed save still uses up its number")
+	assert.Equal(t, "2.png", entries[0].File)
+	assert.Equal(t, []string{"screenshot:2"}, messagesAt(hook, logrus.InfoLevel))
 }
 
 func newTestLogger() (logrus.FieldLogger, *logtest.Hook) {
