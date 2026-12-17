@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -584,4 +585,72 @@ func TestConnectionSendDoesNotMarkDecodingFailures(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, IsUnreachable(err),
 		"a reply that will not decode came from a browser that answered; got %v", err)
+}
+
+// A close frame stays a close frame once an error carrying it has been wrapped,
+// so handleIOError has to unwrap before it reads the code: websocket's own
+// IsCloseError asserts on the error's type and would miss it. Getting this
+// wrong turns a browser shutting down cleanly into a communication error.
+func TestConnectionHandleIOErrorUnwrapsCloseErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		err      error
+		reported bool // whether it is passed on as an unexpected closure
+		wantCode int
+	}{
+		{
+			name: "normal closure",
+			err:  &websocket.CloseError{Code: websocket.CloseNormalClosure},
+		},
+		{
+			name: "wrapped normal closure",
+			err:  AsUnreachable(&websocket.CloseError{Code: websocket.CloseNormalClosure}),
+		},
+		{
+			name: "wrapped going away",
+			err:  fmt.Errorf("reading: %w", &websocket.CloseError{Code: websocket.CloseGoingAway}),
+		},
+		{
+			name:     "wrapped abnormal closure",
+			err:      AsUnreachable(&websocket.CloseError{Code: websocket.CloseAbnormalClosure}),
+			reported: true,
+			wantCode: websocket.CloseAbnormalClosure,
+		},
+		{
+			name:     "not a close error",
+			err:      AsUnreachable(errors.New("broken pipe")),
+			reported: true,
+			wantCode: websocket.CloseGoingAway,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn := &Connection{
+				logger:  log.NewNullLogger(),
+				errorCh: make(chan error, 1),
+				closeCh: make(chan int, 1),
+				done:    make(chan struct{}),
+				closing: make(chan struct{}),
+			}
+
+			conn.handleIOError(tt.err)
+
+			if !tt.reported {
+				assert.Empty(t, conn.errorCh, "a clean close must not be reported as an error")
+				assert.Empty(t, conn.closeCh, "a clean close must not end the connection itself")
+
+				return
+			}
+
+			require.Len(t, conn.errorCh, 1, "an unexpected closure must be reported")
+			assert.ErrorIs(t, <-conn.errorCh, tt.err)
+			require.Len(t, conn.closeCh, 1, "an unexpected closure must end the connection")
+			assert.Equal(t, tt.wantCode, <-conn.closeCh)
+		})
+	}
 }

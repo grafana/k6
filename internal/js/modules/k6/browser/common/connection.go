@@ -143,7 +143,6 @@ type Connection struct {
 	onTargetAttachedToTarget func(*target.EventAttachedToTarget) bool
 }
 
-// NewConnection creates a new browser.
 // isDialableWSURL reports whether wsURL is shaped like something the WebSocket
 // dialer will actually try to reach: a ws or wss URL with a host. When it is
 // not, the dial fails locally without a packet being sent, so the failure is
@@ -157,6 +156,7 @@ func isDialableWSURL(wsURL string) bool {
 	return (u.Scheme == "ws" || u.Scheme == "wss") && u.Host != ""
 }
 
+// NewConnection creates a new browser.
 func NewConnection(
 	ctx context.Context,
 	wsURL string,
@@ -305,9 +305,15 @@ func (c *Connection) createSession(info *target.Info) (*Session, error) {
 }
 
 func (c *Connection) handleIOError(err error) {
-	if closing := c.isClosing(); websocket.IsCloseError(
-		err, websocket.CloseNormalClosure, websocket.CloseGoingAway,
-	) || closing {
+	// Unwrap before reading the close code: websocket.IsCloseError asserts on
+	// the error's own type, so it does not see a CloseError that something on
+	// the way here wrapped.
+	var cerr *websocket.CloseError
+	isCloseErr := errors.As(err, &cerr)
+	normalClose := isCloseErr &&
+		(cerr.Code == websocket.CloseNormalClosure || cerr.Code == websocket.CloseGoingAway)
+
+	if closing := c.isClosing(); normalClose || closing {
 		c.logger.Debugf("cdp", "received IO error: %v, connection is closing: %v", err, closing)
 		return
 	}
@@ -319,11 +325,8 @@ func (c *Connection) handleIOError(err error) {
 	case <-c.done:
 		return
 	}
-	var (
-		cerr *websocket.CloseError
-		code = websocket.CloseGoingAway
-	)
-	if errors.As(err, &cerr) {
+	code := websocket.CloseGoingAway
+	if isCloseErr {
 		code = cerr.Code
 	}
 	select {
