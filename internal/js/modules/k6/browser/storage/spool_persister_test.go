@@ -198,6 +198,24 @@ func TestSpoolFilePersister_GapAfterFailedSave(t *testing.T) {
 	assert.Equal(t, []string{"screenshot:2"}, messagesAt(hook, logrus.InfoLevel))
 }
 
+func TestSpoolFilePersister_RunFolderNotRetried(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "screenshots")
+	require.NoError(t, os.WriteFile(dir, nil, 0o600)) //nolint:forbidigo
+	logger, hook := newTestLogger()
+	p := NewSpoolFilePersister(dir, logger)
+
+	require.NoError(t, p.Persist(context.Background(), "a.png", strings.NewReader(testPNG)))
+	require.NoError(t, os.Remove(dir)) //nolint:forbidigo
+	require.NoError(t, p.Persist(context.Background(), "b.png", strings.NewReader(testPNG)))
+
+	assert.NoFileExists(t, dir)
+	assert.NoDirExists(t, dir)
+	assert.Len(t, messagesAt(hook, logrus.WarnLevel), 2)
+	assert.Empty(t, messagesAt(hook, logrus.InfoLevel))
+}
+
 func newTestLogger() (logrus.FieldLogger, *logtest.Hook) {
 	return logtest.NewNullLogger()
 }

@@ -52,8 +52,11 @@ type SpoolFilePersister struct {
 	// n is the number given to the last screenshot of the run.
 	n atomic.Int64
 
-	runDirMu sync.Mutex
-	runDir   string
+	// runDirOnce creates the run folder on the first screenshot. If that
+	// fails, it isn't tried again and no screenshot of the run is saved.
+	runDirOnce sync.Once
+	runDir     string
+	runDirErr  error
 
 	// manifestMu keeps manifest lines whole when screenshots are saved
 	// at the same time.
@@ -135,24 +138,18 @@ func (s *SpoolFilePersister) save(n int, path string, capturedAt time.Time, data
 // ensureRunDir creates the folder for this run on the first call. The name
 // starts with the time so that folders sort in the order runs started.
 func (s *SpoolFilePersister) ensureRunDir(now time.Time) (string, error) {
-	s.runDirMu.Lock()
-	defer s.runDirMu.Unlock()
+	s.runDirOnce.Do(func() {
+		if err := os.MkdirAll(s.dir, 0o755); err != nil { //nolint:forbidigo,gosec
+			s.runDirErr = err
+			return
+		}
+		s.runDir, s.runDirErr = os.MkdirTemp(s.dir, now.UTC().Format("20060102T150405Z")+"-") //nolint:forbidigo
+		if s.runDirErr == nil {
+			s.logger.Debugf("saving screenshots to %s", s.runDir)
+		}
+	})
 
-	if s.runDir != "" {
-		return s.runDir, nil
-	}
-
-	if err := os.MkdirAll(s.dir, 0o755); err != nil { //nolint:forbidigo,gosec
-		return "", err
-	}
-	runDir, err := os.MkdirTemp(s.dir, now.UTC().Format("20060102T150405Z")+"-") //nolint:forbidigo
-	if err != nil {
-		return "", err
-	}
-	s.runDir = runDir
-	s.logger.Debugf("saving screenshots to %s", runDir)
-
-	return runDir, nil
+	return s.runDir, s.runDirErr
 }
 
 func writeNewFile(name string, data []byte) (err error) {
