@@ -390,6 +390,19 @@ func mapLocator(vu moduleVU, lo *common.Locator) mapping {
 				return lo.SelectOption(convValues, copts) //nolint:wrapcheck
 			}), nil
 		}),
+		"setInputFiles": networkCall(func(files sobek.Value, opts sobek.Value) (*sobek.Promise, error) {
+			copts, err := parseFrameSetInputFilesOptions(rt, opts, lo.Timeout())
+			if err != nil {
+				return nil, fmt.Errorf("parsing setInputFiles options: %w", err)
+			}
+			pfiles := new(common.Files)
+			if err := pfiles.Parse(vu.Context(), files); err != nil {
+				return nil, fmt.Errorf("parsing setInputFiles parameter: %w", err)
+			}
+			return promise(vu, func() (any, error) {
+				return nil, lo.SetInputFiles(pfiles, copts) //nolint:wrapcheck
+			}), nil
+		}),
 		"press": networkCall(func(key string, opts sobek.Value) (*sobek.Promise, error) {
 			copts, err := parseFramePressOptions(rt, opts, lo.Timeout())
 			if err != nil {
