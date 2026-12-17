@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"go.k6.io/k6/v2/cmd/state"
+	"go.k6.io/k6/v2/errext"
+	"go.k6.io/k6/v2/errext/exitcodes"
 	"go.k6.io/k6/v2/ext"
 	"go.k6.io/k6/v2/internal/output/cloud"
 	"go.k6.io/k6/v2/internal/output/csv"
@@ -148,10 +150,10 @@ func createOutputs(
 		outputType, outputArg, _ := strings.Cut(outputFullArg, "=")
 		outputConstructor, ok := outputConstructors[outputType]
 		if !ok {
-			return nil, fmt.Errorf(
+			return nil, errext.WithExitCodeIfNone(fmt.Errorf(
 				"invalid output type '%s', available types are: %s",
 				outputType, getPossibleIDList(outputConstructors),
-			)
+			), exitcodes.InvalidConfig)
 		}
 		if _, builtinErr := builtinOutputString(outputType); builtinErr == nil {
 			err := test.preInitState.Usage.Strings("outputs", outputType)
