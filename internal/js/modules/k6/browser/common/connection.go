@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -144,16 +146,28 @@ type Connection struct {
 }
 
 // isDialableWSURL reports whether wsURL is shaped like something the WebSocket
-// dialer will actually try to reach: a ws or wss URL with a host. When it is
-// not, the dial fails locally without a packet being sent, so the failure is
-// the endpoint, not the browser behind it.
+// dialer could reach: a ws or wss URL with a host and, if it carries one, a
+// port that can exist. When it is not, the dial fails on the endpoint itself
+// without anything being reached, so the failure is the endpoint and not the
+// browser behind it.
 func isDialableWSURL(wsURL string) bool {
 	u, err := url.Parse(wsURL)
 	if err != nil {
 		return false
 	}
 
-	return (u.Scheme == "ws" || u.Scheme == "wss") && u.Host != ""
+	if (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
+		return false
+	}
+
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // NewConnection creates a new browser.
@@ -386,6 +400,23 @@ func (c *Connection) deliverToSession(session *Session, msg *cdproto.Message) (s
 	return false
 }
 
+// markIfTransport marks err as the browser not answering when it is the
+// connection that failed. A reply that will not parse, whether its syntax or
+// its shape is wrong, came from a browser that did answer and is left alone;
+// a read that never finished, such as the browser vanishing mid-frame, did
+// not.
+func markIfTransport(err error) error {
+	var (
+		closeErr *websocket.CloseError
+		netErr   net.Error
+	)
+	if errors.As(err, &closeErr) || errors.As(err, &netErr) {
+		return AsUnreachable(err)
+	}
+
+	return err
+}
+
 //nolint:funlen,gocognit
 func (c *Connection) recvLoop() {
 	c.logger.Debugf("Connection:recvLoop", "wsURL:%q", c.wsURL)
@@ -400,6 +431,8 @@ func (c *Connection) recvLoop() {
 		var msg cdproto.Message
 		err = jsonv2.UnmarshalRead(reader, &msg, defaultJSONV2Options)
 		if err != nil {
+			err = markIfTransport(err)
+
 			select {
 			case c.errorCh <- err:
 				c.logger.Debugf("Connection:recvLoop:<-err", "wsURL:%q err:%v", c.wsURL, err)

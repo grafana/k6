@@ -508,6 +508,18 @@ func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 			wsURL:           "://nonsense",
 			wantUnreachable: false,
 		},
+		{
+			// No browser can listen on a port that cannot exist, so the dial
+			// fails on the endpoint without anything being reached.
+			name:            "port out of range",
+			wsURL:           "ws://127.0.0.1:99999/devtools/browser/unreachable",
+			wantUnreachable: false,
+		},
+		{
+			name:            "port zero",
+			wsURL:           "ws://127.0.0.1:0/devtools/browser/unreachable",
+			wantUnreachable: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -546,6 +558,7 @@ func TestConnectionSendDoesNotMarkProtocolErrors(t *testing.T) {
 
 	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
 	require.NoError(t, err)
+	t.Cleanup(conn.Close)
 
 	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
 	err = action.Do(ctx, conn)
@@ -578,6 +591,7 @@ func TestConnectionSendDoesNotMarkDecodingFailures(t *testing.T) {
 
 	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
 	require.NoError(t, err)
+	t.Cleanup(conn.Close)
 
 	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
 	err = action.Do(ctx, conn)
@@ -653,4 +667,42 @@ func TestConnectionHandleIOErrorUnwrapsCloseErrors(t *testing.T) {
 			assert.Equal(t, tt.wantCode, <-conn.closeCh)
 		})
 	}
+}
+
+// A browser that starts a reply and then disappears never answered, however far
+// into the frame it got. The failure can surface either as the frame read ending
+// or as the decode of a reply that never arrived in full, so the classification
+// has to hold whichever notices first.
+func TestConnectionSendMarksBrowserVanishingMidFrame(t *testing.T) {
+	t.Parallel()
+
+	server := ws.NewServer(t, ws.WithCDPHandler("/cdp",
+		func(conn *websocket.Conn, msg *cdproto.Message, _ chan cdproto.Message, _ chan struct{}) {
+			if msg.Method == "" {
+				return
+			}
+			// Announce a reply, deliver part of it, then drop the connection
+			// without a close frame.
+			w, err := conn.NextWriter(websocket.TextMessage)
+			if err != nil {
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":1,"result":{"unfinished":`))
+			_ = conn.UnderlyingConn().Close()
+		}, nil))
+
+	ctx := context.Background()
+	u, err := url.Parse(server.ServerHTTP.URL)
+	require.NoError(t, err)
+
+	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
+	require.NoError(t, err)
+	t.Cleanup(conn.Close)
+
+	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
+	err = action.Do(ctx, conn)
+
+	require.Error(t, err)
+	assert.True(t, IsUnreachable(err),
+		"a browser that vanished mid-reply never answered; got %v", err)
 }
