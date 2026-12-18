@@ -198,6 +198,41 @@ func TestResponseCallbackInAction(t *testing.T) {
 				},
 			},
 		},
+		"per request undefined keeps default": {
+			code: `http.request("GET", "HTTPBIN_URL/status/404", null, {responseCallback: undefined});`,
+			expectedSamples: []expectedSample{
+				{
+					tags: map[string]string{
+						"method":            "GET",
+						"url":               sr("HTTPBIN_URL/status/404"),
+						"name":              sr("HTTPBIN_URL/status/404"),
+						"status":            "404",
+						"error_code":        "1404",
+						"group":             "",
+						"expected_response": "false",
+						"proto":             "HTTP/1.1",
+					},
+					metrics: allHTTPMetrics,
+				},
+			},
+		},
+		"per request null disables callback on 404": {
+			code: `http.request("GET", "HTTPBIN_URL/status/404", null, {responseCallback: null});`,
+			expectedSamples: []expectedSample{
+				{
+					tags: map[string]string{
+						"method":     "GET",
+						"url":        sr("HTTPBIN_URL/status/404"),
+						"name":       sr("HTTPBIN_URL/status/404"),
+						"status":     "404",
+						"error_code": "1404",
+						"group":      "",
+						"proto":      "HTTP/1.1",
+					},
+					metrics: HTTPMetricsWithoutFailed,
+				},
+			},
+		},
 		"per request overwrite with null": {
 			code: `http.request("GET", "HTTPBIN_URL/redirect/1", null, {responseCallback: null});`,
 			expectedSamples: []expectedSample{
