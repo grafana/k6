@@ -20,6 +20,8 @@ import (
 // the same high-level formatting as LZ4 block format with the following encoding changes:
 // For Min Match of 4 bytes, Copy length value 1-15 means length 4-18 with 18 bytes adding an extra byte.
 // ONLY "Min match of 4 bytes" is supported.
+//
+// Deprecated: S2 is superseded by github.com/minio/minlz.
 type LZ4sConverter struct {
 	noAsm bool
 }
@@ -38,6 +40,14 @@ func (l *LZ4sConverter) ConvertBlock(dst, src []byte) ([]byte, int, error) {
 
 	s, d := 0, len(dst)
 	dst = dst[:cap(dst)]
+	if d == len(dst) {
+		if len(src) == 1 && src[0] == 0 {
+			// An empty block converts to nothing, so no room is needed.
+			return dst[:d], 0, nil
+		}
+		// No room to write anything; keep a nil dst away from the assembly.
+		return nil, 0, ErrDstTooSmall
+	}
 	if !debug && hasAsm && !l.noAsm {
 		res, sz := cvtLZ4sBlockAsm(dst[d:], src)
 		if res < 0 {
@@ -88,6 +98,10 @@ func (l *LZ4sConverter) ConvertBlock(dst, src []byte) ([]byte, int, error) {
 				}
 				val := src[s]
 				ll += int(val)
+				// Checking per byte keeps ll from overflowing on 32-bit.
+				if ll >= len(src)-s {
+					return nil, 0, ErrCorrupt
+				}
 				if val != 255 {
 					break
 				}
@@ -112,6 +126,9 @@ func (l *LZ4sConverter) ConvertBlock(dst, src []byte) ([]byte, int, error) {
 			d += emitLiteralGo(dst[d:], src[s:s+ll])
 			s += ll
 			uncompressed += ll
+			if uncompressed < 0 {
+				return nil, 0, ErrTooLarge
+			}
 		}
 
 		// Check if we are done...
@@ -155,6 +172,10 @@ func (l *LZ4sConverter) ConvertBlock(dst, src []byte) ([]byte, int, error) {
 				val := src[s]
 				s++
 				ml += int(val)
+				// ml and uncompressed can overflow on 32-bit.
+				if ml < 0 {
+					return nil, 0, ErrTooLarge
+				}
 				if val != 255 {
 					if s >= len(src) {
 						if debug {
@@ -279,6 +300,9 @@ func (l *LZ4sConverter) ConvertBlock(dst, src []byte) ([]byte, int, error) {
 			lastOffset = offset
 		}
 		uncompressed += ml
+		if uncompressed < 0 {
+			return nil, 0, ErrTooLarge
+		}
 		if d > dLimit {
 			return nil, 0, ErrDstTooSmall
 		}
@@ -300,6 +324,14 @@ func (l *LZ4sConverter) ConvertBlockSnappy(dst, src []byte) ([]byte, int, error)
 
 	s, d := 0, len(dst)
 	dst = dst[:cap(dst)]
+	if d == len(dst) {
+		if len(src) == 1 && src[0] == 0 {
+			// An empty block converts to nothing, so no room is needed.
+			return dst[:d], 0, nil
+		}
+		// No room to write anything; keep a nil dst away from the assembly.
+		return nil, 0, ErrDstTooSmall
+	}
 	// Use assembly when possible
 	if !debug && hasAsm && !l.noAsm {
 		res, sz := cvtLZ4sBlockSnappyAsm(dst[d:], src)
@@ -350,6 +382,10 @@ func (l *LZ4sConverter) ConvertBlockSnappy(dst, src []byte) ([]byte, int, error)
 				}
 				val := src[s]
 				ll += int(val)
+				// Checking per byte keeps ll from overflowing on 32-bit.
+				if ll >= len(src)-s {
+					return nil, 0, ErrCorrupt
+				}
 				if val != 255 {
 					break
 				}
@@ -373,6 +409,9 @@ func (l *LZ4sConverter) ConvertBlockSnappy(dst, src []byte) ([]byte, int, error)
 			d += emitLiteralGo(dst[d:], src[s:s+ll])
 			s += ll
 			uncompressed += ll
+			if uncompressed < 0 {
+				return nil, 0, ErrTooLarge
+			}
 		}
 
 		// Check if we are done...
@@ -416,6 +455,10 @@ func (l *LZ4sConverter) ConvertBlockSnappy(dst, src []byte) ([]byte, int, error)
 				val := src[s]
 				s++
 				ml += int(val)
+				// ml and uncompressed can overflow on 32-bit.
+				if ml < 0 {
+					return nil, 0, ErrTooLarge
+				}
 				if val != 255 {
 					if s >= len(src) {
 						if debug {
@@ -462,6 +505,9 @@ func (l *LZ4sConverter) ConvertBlockSnappy(dst, src []byte) ([]byte, int, error)
 			break
 		}
 		uncompressed += ml
+		if uncompressed < 0 {
+			return nil, 0, ErrTooLarge
+		}
 		if d > dLimit {
 			return nil, 0, ErrDstTooSmall
 		}
