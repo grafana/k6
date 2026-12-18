@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -214,6 +216,79 @@ func TestSpoolFilePersister_RunFolderNotRetried(t *testing.T) {
 	assert.NoDirExists(t, dir)
 	assert.Len(t, messagesAt(hook, logrus.WarnLevel), 2)
 	assert.Empty(t, messagesAt(hook, logrus.InfoLevel))
+}
+
+func TestSpoolFilePersister_PartialWrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		failOn string
+	}{
+		{name: "image", failOn: "1.png"},
+		{name: "manifest", failOn: spoolManifestName},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			logger, hook := newTestLogger()
+			p := NewSpoolFilePersister(dir, logger)
+			p.openFile = failFirstWriteTo(tt.failOn)
+
+			require.NoError(t, p.Persist(context.Background(), "a.png", strings.NewReader(testPNG)))
+			require.NoError(t, p.Persist(context.Background(), "b.png", strings.NewReader(testPNG)))
+
+			runDir := onlyRunDir(t, dir)
+			assert.ElementsMatch(t, []string{"2.png", spoolManifestName}, fileNames(t, runDir))
+			entries := readManifest(t, runDir)
+			require.Len(t, entries, 1)
+			assert.Equal(t, 2, entries[0].N)
+			assert.Len(t, messagesAt(hook, logrus.WarnLevel), 1)
+		})
+	}
+}
+
+// failFirstWriteTo opens files like os.OpenFile, but the first write to a
+// file named base writes half of the data and then fails as if the disk
+// were full.
+func failFirstWriteTo(base string) func(string, int, fs.FileMode) (spoolFile, error) {
+	var failed atomic.Bool
+	return func(name string, flag int, perm fs.FileMode) (spoolFile, error) {
+		f, err := os.OpenFile(name, flag, perm) //nolint:forbidigo
+		if err != nil {
+			return nil, err
+		}
+		if filepath.Base(name) != base || !failed.CompareAndSwap(false, true) {
+			return f, nil
+		}
+		return &partialWriteFile{spoolFile: f}, nil
+	}
+}
+
+type partialWriteFile struct {
+	spoolFile
+}
+
+func (f *partialWriteFile) Write(p []byte) (int, error) {
+	n, err := f.spoolFile.Write(p[:len(p)/2])
+	if err != nil {
+		return n, err
+	}
+	return n, syscall.ENOSPC
+}
+
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir) //nolint:forbidigo
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }
 
 func newTestLogger() (logrus.FieldLogger, *logtest.Hook) {

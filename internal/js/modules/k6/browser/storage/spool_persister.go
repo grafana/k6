@@ -45,9 +45,10 @@ type spoolManifestEntry struct {
 // Persist never returns an error: failing to save a screenshot is logged and
 // must not fail the test.
 type SpoolFilePersister struct {
-	dir    string
-	logger logrus.FieldLogger
-	now    func() time.Time
+	dir      string
+	logger   logrus.FieldLogger
+	now      func() time.Time
+	openFile func(name string, flag int, perm fs.FileMode) (spoolFile, error)
 
 	// n is the number given to the last screenshot of the run.
 	n atomic.Int64
@@ -63,6 +64,13 @@ type SpoolFilePersister struct {
 	manifestMu sync.Mutex
 }
 
+// spoolFile is the part of *os.File that SpoolFilePersister uses.
+type spoolFile interface {
+	io.WriteCloser
+	Stat() (fs.FileInfo, error)
+	Truncate(size int64) error
+}
+
 // NewSpoolFilePersister creates a SpoolFilePersister that saves into dir.
 // No folder is created until the first screenshot is saved.
 func NewSpoolFilePersister(dir string, logger logrus.FieldLogger) *SpoolFilePersister {
@@ -70,6 +78,9 @@ func NewSpoolFilePersister(dir string, logger logrus.FieldLogger) *SpoolFilePers
 		dir:    dir,
 		logger: logger,
 		now:    time.Now,
+		openFile: func(name string, flag int, perm fs.FileMode) (spoolFile, error) {
+			return os.OpenFile(name, flag, perm) //nolint:forbidigo,gosec
+		},
 	}
 }
 
@@ -109,7 +120,7 @@ func (s *SpoolFilePersister) save(n int, path string, capturedAt time.Time, data
 
 	name := strconv.Itoa(n) + ext
 	file := filepath.Join(runDir, name)
-	if err := writeNewFile(file, buf); err != nil {
+	if err := s.writeNewFile(file, buf); err != nil {
 		return err
 	}
 
@@ -152,14 +163,17 @@ func (s *SpoolFilePersister) ensureRunDir(now time.Time) (string, error) {
 	return s.runDir, s.runDirErr
 }
 
-func writeNewFile(name string, data []byte) (err error) {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:forbidigo,gosec
+func (s *SpoolFilePersister) writeNewFile(name string, data []byte) (err error) {
+	f, err := s.openFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:forbidigo
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
+		}
+		if err != nil {
+			_ = os.Remove(name) //nolint:forbidigo
 		}
 	}()
 
@@ -172,7 +186,7 @@ func (s *SpoolFilePersister) appendManifestLine(runDir string, line []byte) (err
 	defer s.manifestMu.Unlock()
 
 	name := filepath.Join(runDir, spoolManifestName)
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600) //nolint:forbidigo,gosec
+	f, err := s.openFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600) //nolint:forbidigo
 	if err != nil {
 		return err
 	}
@@ -182,8 +196,19 @@ func (s *SpoolFilePersister) appendManifestLine(runDir string, line []byte) (err
 		}
 	}()
 
-	_, err = f.Write(append(line, '\n'))
-	return err
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(append(line, '\n')); err != nil {
+		// Drop a partly written line, so the next line doesn't join onto it.
+		if terr := f.Truncate(info.Size()); terr != nil {
+			return errors.Join(err, terr)
+		}
+		return err
+	}
+
+	return nil
 }
 
 const (
