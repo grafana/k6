@@ -112,6 +112,8 @@ func createCloudTest(gs *state.GlobalState, test *loadedAndConfiguredTest) error
 	var testArchive *lib.Archive
 	if !test.derivedConfig.NoArchiveUpload.Bool {
 		testArchive = test.makeArchive()
+		// The runner only has the script options at this point, so include the CLI/env/config ones.
+		testArchive.Options = test.consolidatedConfig.Options
 	}
 
 	logger := gs.Logger.WithFields(logrus.Fields{"output": builtinOutputCloud.String()})

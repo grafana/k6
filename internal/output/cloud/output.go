@@ -438,6 +438,10 @@ func (out *Output) getRunStatus(testErr error) cloudapi.RunStatus {
 			return cloudapi.RunStatusAbortedLimit
 		case errext.AbortedByOutput:
 			return cloudapi.RunStatusAbortedSystem
+		case errext.AbortedByDependency:
+			// Something k6 depends on was unavailable, which is neither the
+			// user's doing nor the script's.
+			return cloudapi.RunStatusAbortedSystem
 		case errext.AbortedByThresholdsAfterTestEnd:
 			// The test run finished normally, it wasn't prematurely aborted by
 			// anything while running, but the thresholds failed at the end and

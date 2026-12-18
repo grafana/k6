@@ -19,6 +19,7 @@ import (
 func mapLocator(vu moduleVU, lo *common.Locator) mapping {
 	rt := vu.Runtime()
 	maps := mapping{
+		"__locator": lo,
 		"all": passiveCall(func() *sobek.Promise {
 			return promise(vu, func() (any, error) {
 				all, err := lo.All()
@@ -330,6 +331,27 @@ func mapLocator(vu moduleVU, lo *common.Locator) mapping {
 			ml := mapLocator(vu, lo.Nth(nth))
 			return rt.ToValue(ml).ToObject(rt)
 		}),
+		"or": passiveCall(func(locatorObj sobek.Value) (mapping, error) {
+			if k6common.IsNullish(locatorObj) {
+				return nil, errors.New("locator is required")
+			}
+
+			obj := locatorObj.ToObject(rt)
+			innerLocVal := obj.Get("__locator")
+			if k6common.IsNullish(innerLocVal) {
+				return nil, errors.New("internal locator is missing")
+			}
+			innerLoc, ok := innerLocVal.Export().(*common.Locator)
+			if !ok {
+				return nil, errors.New("internal locator has invalid type")
+			}
+
+			newLoc, err := lo.Or(innerLoc)
+			if err != nil {
+				return nil, err
+			}
+			return mapLocator(vu, newLoc), nil
+		}),
 		"textContent": passiveCall(func(opts sobek.Value) (*sobek.Promise, error) {
 			copts, err := parseFrameTextContentOptions(rt, opts, lo.Timeout())
 			if err != nil {
@@ -366,6 +388,19 @@ func mapLocator(vu moduleVU, lo *common.Locator) mapping {
 			}
 			return promise(vu, func() (any, error) {
 				return lo.SelectOption(convValues, copts) //nolint:wrapcheck
+			}), nil
+		}),
+		"setInputFiles": networkCall(func(files sobek.Value, opts sobek.Value) (*sobek.Promise, error) {
+			copts, err := parseFrameSetInputFilesOptions(rt, opts, lo.Timeout())
+			if err != nil {
+				return nil, fmt.Errorf("parsing setInputFiles options: %w", err)
+			}
+			pfiles := new(common.Files)
+			if err := pfiles.Parse(vu.Context(), files); err != nil {
+				return nil, fmt.Errorf("parsing setInputFiles parameter: %w", err)
+			}
+			return promise(vu, func() (any, error) {
+				return nil, lo.SetInputFiles(pfiles, copts) //nolint:wrapcheck
 			}), nil
 		}),
 		"press": networkCall(func(key string, opts sobek.Value) (*sobek.Promise, error) {
