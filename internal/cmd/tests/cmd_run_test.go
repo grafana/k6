@@ -2,12 +2,10 @@ package tests
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2528,12 +2526,19 @@ func TestBrowserPermissions(t *testing.T) {
 func TestBrowserRemoteEndpointExitCodes(t *testing.T) {
 	t.Parallel()
 
-	// Take a port and hand it straight back, so connecting to it is refused
-	// rather than left hanging.
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	unreachable := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
-	require.NoError(t, l.Close())
+	// Port 1 is refused rather than left hanging, and sits outside the range
+	// the OS hands out, so nothing else in this binary can take it: a port
+	// obtained by binding and closing again can be picked up by any other
+	// listener before the dial, leaving this connecting to something.
+	const unreachable = "ws://127.0.0.1:1/devtools/browser/unreachable"
+
+	// Something that answers the handshake and never upgrades, as a proxy or an
+	// authenticating gateway in front of the browser would.
+	guarded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(guarded.Close)
+	guardedWS := "ws" + strings.TrimPrefix(guarded.URL, "http") + "/devtools/browser/guarded"
 
 	tests := []struct {
 		name     string
@@ -2555,14 +2560,29 @@ func TestBrowserRemoteEndpointExitCodes(t *testing.T) {
 			wantCode: exitcodes.ScriptAborted,
 			wantLog:  "malformed ws or wss URL",
 		},
+		{
+			// Something answered, so the browser is not what was unavailable:
+			// whatever is in front of it turned the connection down.
+			name:     "a refused handshake is not a dependency failure",
+			wsURL:    guardedWS,
+			wantCode: exitcodes.ScriptAborted,
+			wantLog:  "bad handshake",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			// The iteration yields before it touches the browser so that the
+			// failure under test is the one that surfaces. Building the browser
+			// fails at the start of the iteration, but that does not hold the
+			// iteration back: a body that reaches for the browser straight away
+			// can get in first and fail with the browser missing from the
+			// registry, which says nothing about why it could not be built.
 			script := `
 			import { browser } from 'k6/browser';
+			import { sleep } from 'k6';
 
 			export const options = {
 				scenarios: {
@@ -2578,6 +2598,7 @@ func TestBrowserRemoteEndpointExitCodes(t *testing.T) {
 			}
 
 			export default function() {
+			  sleep(1)
 			  browser.isConnected()
 			};
 			`

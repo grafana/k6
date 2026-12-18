@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,29 +143,40 @@ type Connection struct {
 	onTargetAttachedToTarget func(*target.EventAttachedToTarget) bool
 }
 
-// isDialableWSURL reports whether wsURL is shaped like something the WebSocket
-// dialer could reach: a ws or wss URL with a host and, if it carries one, a
-// port that can exist. When it is not, the dial fails on the endpoint itself
-// without anything being reached, so the failure is the endpoint and not the
-// browser behind it.
-func isDialableWSURL(wsURL string) bool {
-	u, err := url.Parse(wsURL)
-	if err != nil {
-		return false
+// markDialFailure marks connErr as the browser not answering when that is what
+// happened. It reads the failure itself rather than the endpoint it was given,
+// because what the dialer does with an endpoint is not decidable from the URL:
+// it rejects user info without dialing, and it dials a hostless ws:// URL as
+// localhost:80.
+//
+// response is the handshake's reply, which the dialer returns alongside the
+// error whenever it got one.
+func markDialFailure(connErr error, response *http.Response) error {
+	// Whatever it answered with, a browser that answered is reachable: a 401 or
+	// a 404 on the handshake is one that is there and turned us away.
+	if response != nil {
+		return connErr
 	}
 
-	if (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
-		return false
-	}
+	var (
+		opErr   *net.OpError
+		addrErr *net.AddrError
+	)
 
-	if port := u.Port(); port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return false
-		}
+	switch {
+	case errors.As(connErr, &addrErr):
+		// The address cannot name a destination, as an out-of-range port
+		// cannot, so nothing was contacted and nothing is known about the
+		// browser.
+		return connErr
+	case errors.As(connErr, &opErr), errors.Is(connErr, context.DeadlineExceeded):
+		// The dial reached out and got nothing back.
+		return AsUnreachable(connErr)
+	default:
+		// Anything else failed before the dial, such as a URL the dialer will
+		// not take.
+		return connErr
 	}
-
-	return true
 }
 
 // NewConnection creates a new browser.
@@ -197,14 +206,8 @@ func NewConnection(
 	}
 	if connErr != nil {
 		cancelCtx(fmt.Errorf("failed to dial websocket at %s: %w", wsURL, connErr))
-		if !isDialableWSURL(wsURL) {
-			// The dialer rejected the endpoint without reaching anything, so
-			// this says nothing about whether a browser is there. Returning it
-			// unmarked keeps a mistyped endpoint classified as what it is.
-			return nil, connErr
-		}
 
-		return nil, AsUnreachable(connErr)
+		return nil, markDialFailure(connErr, response)
 	}
 
 	c := Connection{
@@ -401,10 +404,12 @@ func (c *Connection) deliverToSession(session *Session, msg *cdproto.Message) (s
 }
 
 // markIfTransport marks err as the browser not answering when it is the
-// connection that failed. A reply that will not parse, whether its syntax or
-// its shape is wrong, came from a browser that did answer and is left alone;
-// a read that never finished, such as the browser vanishing mid-frame, did
-// not.
+// connection that failed. A read that never finished, such as the browser
+// vanishing mid-frame, is the connection; a reply that arrived and cannot be
+// used came from a browser that did answer, so it is left alone. That covers
+// both a reply that will not parse, whether its syntax or its shape is wrong,
+// and a frame that breaks the WebSocket protocol, which the library reports as
+// a plain error rather than a closure.
 func markIfTransport(err error) error {
 	var (
 		closeErr *websocket.CloseError
@@ -423,8 +428,9 @@ func (c *Connection) recvLoop() {
 	for {
 		_, reader, err := c.conn.NextReader()
 		if err != nil {
-			// Reading from the socket failed: no answer is coming.
-			c.handleIOError(AsUnreachable(err))
+			// The socket failing is the browser not answering; a frame it
+			// rejects as malformed is a browser that answered badly.
+			c.handleIOError(markIfTransport(err))
 			return
 		}
 

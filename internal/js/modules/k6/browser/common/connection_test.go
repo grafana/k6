@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -471,16 +473,24 @@ func TestConnectionCreateSession(t *testing.T) {
 }
 
 // Connecting fails for two unrelated reasons that must not be confused: the
-// browser was not reachable, or the endpoint was never dialable in the first
-// place. Only the former says anything about a dependency being unavailable.
+// browser was not reachable, or nothing was ever reached to begin with. Only
+// the former says anything about a dependency being unavailable.
 func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 	t.Parallel()
 
-	// Take a port and hand it straight back, so connecting to it is refused.
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	refused := "ws://" + l.Addr().String() + "/devtools/browser/unreachable"
-	require.NoError(t, l.Close())
+	// Port 1 is refused rather than left hanging, and sits outside the range
+	// the OS hands out, so nothing else in this binary can take it: a port
+	// obtained by binding and closing again can be picked up by any other
+	// listener before the dial, leaving this connecting to something.
+	const refused = "ws://127.0.0.1:1/devtools/browser/unreachable"
+
+	// A server that answers the handshake and never upgrades, as something
+	// guarding the endpoint would.
+	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(unauthorized.Close)
+	unauthorizedWS := "ws" + strings.TrimPrefix(unauthorized.URL, "http") + "/devtools/browser/guarded"
 
 	tests := []struct {
 		name            string
@@ -493,14 +503,23 @@ func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 			wantUnreachable: true,
 		},
 		{
-			// The dialer rejects these locally, without a packet being sent.
+			// The browser answered the handshake, turning us away rather than
+			// being absent, so this is not a browser that could not be reached.
+			name:            "handshake refused with 401",
+			wsURL:           unauthorizedWS,
+			wantUnreachable: false,
+		},
+		{
+			// The dialer rejects these before dialing, so nothing was reached.
 			name:            "wrong scheme",
 			wsURL:           "http://localhost:9222",
 			wantUnreachable: false,
 		},
 		{
-			name:            "no host",
-			wsURL:           "ws://",
+			// WebSocket URLs may not carry user info, and the dialer turns the
+			// URL down rather than connecting to it.
+			name:            "user info in the URL",
+			wsURL:           "ws://user:pass@127.0.0.1:1/devtools/browser/unreachable",
 			wantUnreachable: false,
 		},
 		{
@@ -509,16 +528,24 @@ func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 			wantUnreachable: false,
 		},
 		{
-			// No browser can listen on a port that cannot exist, so the dial
-			// fails on the endpoint without anything being reached.
+			// An out-of-range port cannot name a destination, so the address is
+			// rejected and nothing is contacted.
 			name:            "port out of range",
 			wsURL:           "ws://127.0.0.1:99999/devtools/browser/unreachable",
 			wantUnreachable: false,
 		},
 		{
+			// These two do reach out and fail, even though the endpoint looks
+			// unusable: port zero is dialed and refused by the OS, and a
+			// hostless URL is dialed as localhost on the default port.
 			name:            "port zero",
 			wsURL:           "ws://127.0.0.1:0/devtools/browser/unreachable",
-			wantUnreachable: false,
+			wantUnreachable: true,
+		},
+		{
+			name:            "no host",
+			wsURL:           "ws://",
+			wantUnreachable: true,
 		},
 	}
 
@@ -669,40 +696,98 @@ func TestConnectionHandleIOErrorUnwrapsCloseErrors(t *testing.T) {
 	}
 }
 
-// A browser that starts a reply and then disappears never answered, however far
-// into the frame it got. The failure can surface either as the frame read ending
-// or as the decode of a reply that never arrived in full, so the classification
-// has to hold whichever notices first.
-func TestConnectionSendMarksBrowserVanishingMidFrame(t *testing.T) {
-	t.Parallel()
+// sendRawFrameOnReply answers the first command with bytes written straight onto
+// the socket, under the WebSocket library rather than through it, so that a test
+// can hand the client a frame the library would never produce. It drops the
+// connection afterwards, since whatever it sent leaves the stream unusable.
+func sendRawFrameOnReply(t *testing.T, path string, frame []byte) *ws.Server {
+	t.Helper()
 
-	server := ws.NewServer(t, ws.WithCDPHandler("/cdp",
+	return ws.NewServer(t, ws.WithCDPHandler(path,
 		func(conn *websocket.Conn, msg *cdproto.Message, _ chan cdproto.Message, _ chan struct{}) {
 			if msg.Method == "" {
 				return
 			}
-			// Announce a reply, deliver part of it, then drop the connection
-			// without a close frame.
-			w, err := conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			_, _ = w.Write([]byte(`{"id":1,"result":{"unfinished":`))
+			_, _ = conn.UnderlyingConn().Write(frame)
 			_ = conn.UnderlyingConn().Close()
 		}, nil))
+}
 
-	ctx := context.Background()
+// dialTestServer connects to a test server and closes the connection when the
+// test ends: ws.Server.Close leaves upgraded sockets alone, so the read and
+// write loops would outlive the test otherwise.
+func dialTestServer(t *testing.T, ctx context.Context, server *ws.Server, path string) *Connection {
+	t.Helper()
+
 	u, err := url.Parse(server.ServerHTTP.URL)
 	require.NoError(t, err)
 
-	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s/cdp", u.Host), log.NewNullLogger(), nil)
+	conn, err := NewConnection(ctx, fmt.Sprintf("ws://%s%s", u.Host, path), log.NewNullLogger(), nil)
 	require.NoError(t, err)
 	t.Cleanup(conn.Close)
 
+	return conn
+}
+
+// A browser that starts a reply and then disappears never answered, however far
+// into the frame it got. The frame header arrives and promises more bytes than
+// the browser goes on to send, so this surfaces as the decode of a reply that
+// never arrived in full rather than as the frame read ending.
+func TestConnectionSendMarksBrowserVanishingMidFrame(t *testing.T) {
+	t.Parallel()
+
+	// A final text frame announcing 100 bytes, followed by 10 of them. Frames
+	// from a server are unmasked, so the length is the whole second byte.
+	frame := append([]byte{0x81, 100}, []byte(`{"id":1,"`)...)
+
+	ctx := context.Background()
+	conn := dialTestServer(t, ctx, sendRawFrameOnReply(t, "/cdp", frame), "/cdp")
+
 	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
-	err = action.Do(ctx, conn)
+	err := action.Do(ctx, conn)
 
 	require.Error(t, err)
 	assert.True(t, IsUnreachable(err),
 		"a browser that vanished mid-reply never answered; got %v", err)
+}
+
+// A browser that breaks the WebSocket protocol is still a browser that answered.
+// The library rejects the frame before any of it is handed over, which is a
+// different failure from the socket going quiet, and must stay classified as one.
+func TestConnectionSendDoesNotMarkMalformedFrames(t *testing.T) {
+	t.Parallel()
+
+	// A text frame with a reserved bit set, which no compression was negotiated
+	// for. The library reads the header, rejects it, and reports a protocol
+	// error rather than a closure.
+	frame := []byte{0xC1, 2, '{', '}'}
+
+	ctx := context.Background()
+	conn := dialTestServer(t, ctx, sendRawFrameOnReply(t, "/cdp", frame), "/cdp")
+
+	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
+	err := action.Do(ctx, conn)
+
+	require.Error(t, err)
+	assert.False(t, IsUnreachable(err),
+		"a browser that sent a malformed frame answered; got %v", err)
+}
+
+// The classification has to survive the handshake: a browser that goes away once
+// the socket is up is as unavailable as one that never took the connection, and
+// the marks that say so live in send and close rather than in the dial.
+func TestConnectionSendMarksBrowserLostAfterConnecting(t *testing.T) {
+	t.Parallel()
+
+	server := ws.NewServer(t, ws.WithClosureAbnormalHandler("/closure-abnormal"))
+
+	ctx := context.Background()
+	conn := dialTestServer(t, ctx, server, "/closure-abnormal")
+
+	action := newCommand(target.SetDiscoverTargets, target.SetDiscoverTargetsParams{Discover: true})
+	err := action.Do(ctx, conn)
+
+	require.Error(t, err)
+	assert.True(t, IsUnreachable(err),
+		"a browser that closed abnormally stopped answering; got %v", err)
 }

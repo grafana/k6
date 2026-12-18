@@ -52,8 +52,8 @@ func (e BigIntParseError) Unwrap() error {
 // answer. It prints exactly as the error it wraps.
 //
 // It exists so that a caller can tell that apart from a failure to set up a
-// browser that answered perfectly well, since the two are nobody's fault in the
-// same way. Only the former is a dependency being unavailable.
+// browser that answered perfectly well, since the two are not the same kind of
+// failure: only the former is a dependency being unavailable.
 type unreachableError struct {
 	err error
 }

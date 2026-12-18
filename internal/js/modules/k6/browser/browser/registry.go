@@ -359,10 +359,11 @@ func (r *browserRegistry) handleIterEvents(
 // for this iteration, which is permanent: every later iteration would fail the
 // same way.
 //
-// It keeps the abort attributed to whatever made the browser unavailable. A
-// remote browser that cannot be reached is a dependency failure, and reporting
-// it as a script abort tells users their script called execution.test.abort()
-// when it did not, sending them looking for code that does not exist.
+// A browser that could not be reached aborts as a dependency failure; every
+// other build failure aborts as a script abort, as it did before. Reporting an
+// unreachable browser as a script abort tells users their script called
+// execution.test.abort() when it did not, sending them looking for code that
+// does not exist.
 func abortOnBuildFailure(vuCtx context.Context, err error) {
 	const format = "error building browser on IterStart: %v"
 
