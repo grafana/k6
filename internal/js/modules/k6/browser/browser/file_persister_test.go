@@ -3,6 +3,7 @@ package browser
 import (
 	"testing"
 
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
@@ -47,12 +48,37 @@ func Test_newScreenshotPersister(t *testing.T) {
 			),
 			wantErr: true,
 		},
+		{
+			name:      "spool",
+			envLookup: env.ConstLookup(env.ScreenshotsDir, "/screenshots"),
+			wantType:  &storage.SpoolFilePersister{},
+		},
+		{
+			name:      "local_empty_dir_env_var",
+			envLookup: env.ConstLookup(env.ScreenshotsDir, ""),
+			wantType:  &storage.LocalFilePersister{},
+		},
+		{
+			name: "spool_and_remote_both_set",
+			envLookup: func(key string) (string, bool) {
+				switch key {
+				case env.ScreenshotsDir:
+					return "/screenshots", true
+				case env.ScreenshotsOutput:
+					return "url=https://127.0.0.1/", true
+				default:
+					return "", false
+				}
+			},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			gotType, err := newScreenshotPersister(tt.envLookup)
+			logger, _ := logtest.NewNullLogger()
+			gotType, err := newScreenshotPersister(tt.envLookup, logger)
 			if tt.wantErr {
 				assert.Error(t, err)
 				return
