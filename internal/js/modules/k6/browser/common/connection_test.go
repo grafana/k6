@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -535,18 +537,16 @@ func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 			wantUnreachable: false,
 		},
 		{
-			// These two do reach out and fail, even though the endpoint looks
-			// unusable: port zero is dialed and refused by the OS, and a
-			// hostless URL is dialed as localhost on the default port.
+			// This one does reach out and fail, even though the endpoint looks
+			// unusable: port zero is dialed and refused by the OS.
 			name:            "port zero",
 			wsURL:           "ws://127.0.0.1:0/devtools/browser/unreachable",
 			wantUnreachable: true,
 		},
-		{
-			name:            "no host",
-			wsURL:           "ws://",
-			wantUnreachable: true,
-		},
+		// A hostless ws:// URL is deliberately not here. The dialer sends it to
+		// localhost on the default HTTP port, so what comes back depends on
+		// whether anything is listening there and on how the platform refuses
+		// it. TestMarkDialFailure covers the classification instead.
 	}
 
 	for _, tt := range tests {
@@ -560,6 +560,112 @@ func TestNewConnectionMarksOnlyUnreachableEndpoints(t *testing.T) {
 			assert.Equal(t, tt.wantUnreachable, IsUnreachable(err))
 		})
 	}
+}
+
+// The classification itself, away from a real network: a dial can fail in ways
+// that are awkward to provoke on every platform, and what matters is which of
+// them mean the browser never answered.
+func TestMarkDialFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		err             error
+		response        *http.Response
+		wantUnreachable bool
+	}{
+		{
+			// Whatever the answer said, something answered.
+			name:            "a handshake that was answered",
+			err:             websocket.ErrBadHandshake,
+			response:        &http.Response{StatusCode: http.StatusUnauthorized},
+			wantUnreachable: false,
+		},
+		{
+			name:            "nothing listening",
+			err:             &net.OpError{Op: "dial", Err: errors.New("connection refused")},
+			wantUnreachable: true,
+		},
+		{
+			name:            "the handshake timed out",
+			err:             context.DeadlineExceeded,
+			wantUnreachable: true,
+		},
+		{
+			// The connection was taken and then dropped before the handshake
+			// finished, which is what a wedged browser looks like from here.
+			name:            "dropped before the handshake finished",
+			err:             io.ErrUnexpectedEOF,
+			wantUnreachable: true,
+		},
+		{
+			name:            "closed without answering",
+			err:             io.EOF,
+			wantUnreachable: true,
+		},
+		{
+			// Wrapped, as the dialer hands these back in practice.
+			name:            "dropped before the handshake, wrapped",
+			err:             fmt.Errorf("reading handshake response: %w", io.ErrUnexpectedEOF),
+			wantUnreachable: true,
+		},
+		{
+			// The address names no destination, so nothing was contacted.
+			name:            "an address that cannot be dialed",
+			err:             &net.OpError{Op: "dial", Err: &net.AddrError{Err: "invalid port", Addr: "99999"}},
+			wantUnreachable: false,
+		},
+		{
+			// Turned down before the dial.
+			name:            "a URL the dialer will not take",
+			err:             errors.New("malformed ws or wss URL"),
+			wantUnreachable: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := markDialFailure(tt.err, tt.response)
+
+			assert.Equal(t, tt.wantUnreachable, IsUnreachable(got))
+			assert.Equal(t, tt.err.Error(), got.Error(), "the message must not change")
+		})
+	}
+}
+
+// A browser whose process is alive but wedged takes the connection and then
+// stops, so the handshake never completes. Nothing answered, however far the
+// connection got, and this is the shape the failure takes in practice.
+func TestNewConnectionMarksABrowserThatGoesQuietMidHandshake(t *testing.T) {
+	t.Parallel()
+
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			// Take the request, then go away without answering it.
+			go func() {
+				_, _ = c.Read(make([]byte, 4096))
+				_ = c.Close()
+			}()
+		}
+	}()
+
+	wsURL := "ws://" + l.Addr().String() + "/devtools/browser/wedged"
+	conn, err := NewConnection(context.Background(), wsURL, log.NewNullLogger(), nil)
+
+	require.Error(t, err)
+	require.Nil(t, conn)
+	assert.True(t, IsUnreachable(err),
+		"a browser that took the connection and never answered is unavailable; got %v", err)
 }
 
 // A browser that answers a command with an error is reachable: it answered. Only

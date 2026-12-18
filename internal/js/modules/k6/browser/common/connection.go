@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -169,7 +170,13 @@ func markDialFailure(connErr error, response *http.Response) error {
 		// cannot, so nothing was contacted and nothing is known about the
 		// browser.
 		return connErr
-	case errors.As(connErr, &opErr), errors.Is(connErr, context.DeadlineExceeded):
+	case errors.As(connErr, &opErr),
+		errors.Is(connErr, context.DeadlineExceeded),
+		// The connection was taken and then went away before the handshake
+		// finished, so the browser took it and never answered. This is what a
+		// browser whose process is alive but wedged looks like from here.
+		errors.Is(connErr, io.EOF),
+		errors.Is(connErr, io.ErrUnexpectedEOF):
 		// The dial reached out and got nothing back.
 		return AsUnreachable(connErr)
 	default:
