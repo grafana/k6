@@ -2205,6 +2205,7 @@ func TestBadLogOutput(t *testing.T) {
 		"NotExist":      "badout",
 		"FileBadConfig": "file=,levels=bad",
 		"LokiBadConfig": "loki=,levels=bad",
+		"OtelBadConfig": "otel=,level=bad",
 	}
 
 	for name, tc := range cases {
