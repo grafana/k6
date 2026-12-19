@@ -346,7 +346,11 @@ func (s *stream) write(input sobek.Value) {
 		s.logger.WithError(err).Warnf("can't marshal message")
 	}
 
-	s.writeQueueCh <- message{msg: b}
+	select {
+	case s.writeQueueCh <- message{msg: b}:
+	case <-s.done:
+		s.logger.Debug("stream is already closed, dropping the message")
+	}
 }
 
 // end closes client the stream
@@ -358,7 +362,11 @@ func (s *stream) end() {
 	s.logger.Debugf("finishing stream %s writing", s.method)
 
 	s.writingState = closed
-	s.writeQueueCh <- message{isClosing: true}
+	select {
+	case s.writeQueueCh <- message{isClosing: true}:
+	case <-s.done:
+		s.logger.Debug("stream is already closed, nothing to close")
+	}
 }
 
 func (s *stream) closeWithError(err error) error {
