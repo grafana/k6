@@ -29,7 +29,6 @@ const (
 	PermissionsPolicyFeatureAutofill                                 PermissionsPolicyFeature = "autofill"
 	PermissionsPolicyFeatureAutoplay                                 PermissionsPolicyFeature = "autoplay"
 	PermissionsPolicyFeatureBluetooth                                PermissionsPolicyFeature = "bluetooth"
-	PermissionsPolicyFeatureBrowsingTopics                           PermissionsPolicyFeature = "browsing-topics"
 	PermissionsPolicyFeatureCamera                                   PermissionsPolicyFeature = "camera"
 	PermissionsPolicyFeatureCapturedSurfaceControl                   PermissionsPolicyFeature = "captured-surface-control"
 	PermissionsPolicyFeatureChDpr                                    PermissionsPolicyFeature = "ch-dpr"
@@ -61,6 +60,7 @@ const (
 	PermissionsPolicyFeatureComputePressure                          PermissionsPolicyFeature = "compute-pressure"
 	PermissionsPolicyFeatureControlledFrame                          PermissionsPolicyFeature = "controlled-frame"
 	PermissionsPolicyFeatureCrossOriginIsolated                      PermissionsPolicyFeature = "cross-origin-isolated"
+	PermissionsPolicyFeatureCrossOriginStorage                       PermissionsPolicyFeature = "cross-origin-storage"
 	PermissionsPolicyFeatureDeferredFetch                            PermissionsPolicyFeature = "deferred-fetch"
 	PermissionsPolicyFeatureDeferredFetchMinimal                     PermissionsPolicyFeature = "deferred-fetch-minimal"
 	PermissionsPolicyFeatureDeviceAttributes                         PermissionsPolicyFeature = "device-attributes"
@@ -83,7 +83,6 @@ const (
 	PermissionsPolicyFeatureHid                                      PermissionsPolicyFeature = "hid"
 	PermissionsPolicyFeatureIdentityCredentialsGet                   PermissionsPolicyFeature = "identity-credentials-get"
 	PermissionsPolicyFeatureIdleDetection                            PermissionsPolicyFeature = "idle-detection"
-	PermissionsPolicyFeatureInterestCohort                           PermissionsPolicyFeature = "interest-cohort"
 	PermissionsPolicyFeatureKeyboardMap                              PermissionsPolicyFeature = "keyboard-map"
 	PermissionsPolicyFeatureLanguageDetector                         PermissionsPolicyFeature = "language-detector"
 	PermissionsPolicyFeatureLanguageModel                            PermissionsPolicyFeature = "language-model"
@@ -107,6 +106,7 @@ const (
 	PermissionsPolicyFeaturePublickeyCredentialsRemoteClientDataJSON PermissionsPolicyFeature = "publickey-credentials-remote-client-data-json"
 	PermissionsPolicyFeatureRewriter                                 PermissionsPolicyFeature = "rewriter"
 	PermissionsPolicyFeatureScreenWakeLock                           PermissionsPolicyFeature = "screen-wake-lock"
+	PermissionsPolicyFeatureSemanticEmbedder                         PermissionsPolicyFeature = "semantic-embedder"
 	PermissionsPolicyFeatureSerial                                   PermissionsPolicyFeature = "serial"
 	PermissionsPolicyFeatureSmartCard                                PermissionsPolicyFeature = "smart-card"
 	PermissionsPolicyFeatureSpeakerSelection                         PermissionsPolicyFeature = "speaker-selection"
@@ -817,6 +817,24 @@ const (
 	FileChooserOpenedModeSelectMultiple FileChooserOpenedMode = "selectMultiple"
 )
 
+// FileChooserOpenedType file chooser dialog type. Only present when
+// intercepted in the browser via Page.setInterceptFileChooserDialog with mode.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Page#event-fileChooserOpened
+type FileChooserOpenedType string
+
+// String returns the FileChooserOpenedType as string value.
+func (t FileChooserOpenedType) String() string {
+	return string(t)
+}
+
+// FileChooserOpenedType values.
+const (
+	FileChooserOpenedTypeOpenFile  FileChooserOpenedType = "openFile"
+	FileChooserOpenedTypeSaveFile  FileChooserOpenedType = "saveFile"
+	FileChooserOpenedTypeDirectory FileChooserOpenedType = "directory"
+)
+
 // FrameDetachedReason [no description].
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Page#event-frameDetached
@@ -936,6 +954,22 @@ const (
 	StartScreencastFormatPng  StartScreencastFormat = "png"
 )
 
+// StartScreenRecordingCaptureArea the area to record. Defaults to target.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Page#method-startScreenRecording
+type StartScreenRecordingCaptureArea string
+
+// String returns the StartScreenRecordingCaptureArea as string value.
+func (t StartScreenRecordingCaptureArea) String() string {
+	return string(t)
+}
+
+// StartScreenRecordingCaptureArea values.
+const (
+	StartScreenRecordingCaptureAreaTarget        StartScreenRecordingCaptureArea = "target"
+	StartScreenRecordingCaptureAreaBrowserWindow StartScreenRecordingCaptureArea = "browserWindow"
+)
+
 // SetWebLifecycleStateState target lifecycle state.
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Page#method-setWebLifecycleState
@@ -986,4 +1020,56 @@ const (
 	SetRPHRegistrationModeModeNone       SetRPHRegistrationModeMode = "none"
 	SetRPHRegistrationModeModeAutoAccept SetRPHRegistrationModeMode = "autoAccept"
 	SetRPHRegistrationModeModeAutoReject SetRPHRegistrationModeMode = "autoReject"
+)
+
+// SetInterceptFileChooserDialogMode intercepts file chooser requests in the
+// browser process instead of the renderer, allowing both <input type="file">
+// and File System Access pickers (showOpenFilePicker, showSaveFilePicker,
+// showDirectoryPicker) to be intercepted. Page.fileChooserOpened omits
+// backendNodeId when mode is specified. - handle: emits Page.fileChooserOpened
+// with requestId and waits for Page.handleFileChooser to accept or cancel the
+// dialog. - cancel: emits Page.fileChooserOpened without requestId and cancels
+// the dialog immediately. When omitted, falls back to legacy renderer-side
+// interception. When multiple sessions on the same target specify mode,
+// Page.fileChooserOpened is broadcast to all of them; if any session uses mode:
+// "cancel", Page.fileChooserOpened is emitted without requestId and the dialog
+// is canceled immediately; otherwise the first Page.handleFileChooser response
+// wins and the chooser is canceled once all participating sessions disable
+// interception, call Page.disable, or disconnect. Mixing mode with legacy
+// interception across different sessions on the same target is rejected with an
+// error. If another intercepted chooser opens while one is pending, the earlier
+// pending chooser is canceled (concurrent <input type="file"> requests are
+// instead rejected before interception). mode: "handle" requires local file
+// access permissions. Ignored when enabled is false.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Page#method-setInterceptFileChooserDialog
+type SetInterceptFileChooserDialogMode string
+
+// String returns the SetInterceptFileChooserDialogMode as string value.
+func (t SetInterceptFileChooserDialogMode) String() string {
+	return string(t)
+}
+
+// SetInterceptFileChooserDialogMode values.
+const (
+	SetInterceptFileChooserDialogModeHandle SetInterceptFileChooserDialogMode = "handle"
+	SetInterceptFileChooserDialogModeCancel SetInterceptFileChooserDialogMode = "cancel"
+)
+
+// HandleFileChooserAction action to take: 'accept' to select paths
+// (canceling the dialog if the paths cannot be selected for the requested
+// dialog type) or 'cancel' to dismiss the dialog.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Page#method-handleFileChooser
+type HandleFileChooserAction string
+
+// String returns the HandleFileChooserAction as string value.
+func (t HandleFileChooserAction) String() string {
+	return string(t)
+}
+
+// HandleFileChooserAction values.
+const (
+	HandleFileChooserActionAccept HandleFileChooserAction = "accept"
+	HandleFileChooserActionCancel HandleFileChooserAction = "cancel"
 )

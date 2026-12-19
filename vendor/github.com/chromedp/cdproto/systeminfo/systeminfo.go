@@ -43,6 +43,18 @@ type GetFeatureStateResult struct {
 // See: https://chromedevtools.github.io/devtools-protocol/tot/SystemInfo#method-getFeatureState
 var GetFeatureState = cdp.Command[GetFeatureStateParams, GetFeatureStateResult]{Method: CommandGetFeatureState}
 
+// GetSupportedScrollbarTypesResult is the result of the command
+// SystemInfo.getSupportedScrollbarTypes.
+type GetSupportedScrollbarTypesResult struct {
+	ScrollbarTypes []ScrollbarType `json:"scrollbarTypes,omitempty,omitzero"`
+}
+
+// GetSupportedScrollbarTypes returns the scrollbar types that
+// Emulation.setDeviceMetricsOverride supports on this platform.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/SystemInfo#method-getSupportedScrollbarTypes
+var GetSupportedScrollbarTypes = cdp.Command[cdp.Empty, GetSupportedScrollbarTypesResult]{Method: CommandGetSupportedScrollbarTypes}
+
 // GetProcessInfoResult is the result of the command
 // SystemInfo.getProcessInfo.
 type GetProcessInfoResult struct {
@@ -56,7 +68,8 @@ var GetProcessInfo = cdp.Command[cdp.Empty, GetProcessInfoResult]{Method: Comman
 
 // Command names.
 const (
-	CommandGetInfo         = "SystemInfo.getInfo"
-	CommandGetFeatureState = "SystemInfo.getFeatureState"
-	CommandGetProcessInfo  = "SystemInfo.getProcessInfo"
+	CommandGetInfo                    = "SystemInfo.getInfo"
+	CommandGetFeatureState            = "SystemInfo.getFeatureState"
+	CommandGetSupportedScrollbarTypes = "SystemInfo.getSupportedScrollbarTypes"
+	CommandGetProcessInfo             = "SystemInfo.getProcessInfo"
 )
