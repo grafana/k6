@@ -2517,6 +2517,104 @@ func TestBrowserPermissions(t *testing.T) {
 	}
 }
 
+// TestBrowserRemoteEndpointExitCodes locks in how k6 classifies a remote
+// browser it cannot use. Either way the run aborts, as it always has: every
+// later iteration would fail the same way. What must not happen is calling
+// both of these the same thing — an unreachable browser is nobody's fault, a
+// mistyped endpoint is configuration, and reporting either as a script abort
+// tells users execution.test.abort() was called when it was not.
+func TestBrowserRemoteEndpointExitCodes(t *testing.T) {
+	t.Parallel()
+
+	// Port 1 is refused rather than left hanging, and sits outside the range
+	// the OS hands out, so nothing else in this binary can take it: a port
+	// obtained by binding and closing again can be picked up by any other
+	// listener before the dial, leaving this connecting to something.
+	const unreachable = "ws://127.0.0.1:1/devtools/browser/unreachable"
+
+	// Something that answers the handshake and never upgrades, as a proxy or an
+	// authenticating gateway in front of the browser would.
+	guarded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(guarded.Close)
+	guardedWS := "ws" + strings.TrimPrefix(guarded.URL, "http") + "/devtools/browser/guarded"
+
+	tests := []struct {
+		name     string
+		wsURL    string
+		wantCode exitcodes.ExitCode
+		wantLog  string
+	}{
+		{
+			name:     "unreachable browser is a dependency failure",
+			wsURL:    unreachable,
+			wantCode: exitcodes.DependencyUnavailable,
+			wantLog:  "connecting to browser DevTools URL",
+		},
+		{
+			// The dialer rejects this without sending a packet, so it says
+			// nothing about whether a browser is there.
+			name:     "malformed endpoint keeps its previous classification",
+			wsURL:    "http://localhost:9222",
+			wantCode: exitcodes.ScriptAborted,
+			wantLog:  "malformed ws or wss URL",
+		},
+		{
+			// Something answered, so the browser is not what was unavailable:
+			// whatever is in front of it turned the connection down.
+			name:     "a refused handshake is not a dependency failure",
+			wsURL:    guardedWS,
+			wantCode: exitcodes.ScriptAborted,
+			wantLog:  "bad handshake",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The iteration yields before it touches the browser so that the
+			// failure under test is the one that surfaces. Building the browser
+			// fails at the start of the iteration, but that does not hold the
+			// iteration back: a body that reaches for the browser straight away
+			// can get in first and fail with the browser missing from the
+			// registry, which says nothing about why it could not be built.
+			script := `
+			import { browser } from 'k6/browser';
+			import { sleep } from 'k6';
+
+			export const options = {
+				scenarios: {
+					browser: {
+						executor: 'shared-iterations',
+						options: {
+							browser: {
+								type: 'chromium',
+							},
+						},
+					},
+				},
+			}
+
+			export default function() {
+			  sleep(1)
+			  browser.isConnected()
+			};
+			`
+
+			ts := getSingleFileTestState(t, script, []string{}, tt.wantCode)
+			ts.Env["K6_BROWSER_WS_URL"] = tt.wsURL
+			cmd.ExecuteWithGlobalState(ts.GlobalState)
+
+			loglines := ts.LoggerHook.Drain()
+			require.NotEmpty(t, loglines)
+			assert.Contains(t, loglines[0].Message, "error building browser on IterStart")
+			assert.Contains(t, loglines[0].Message, tt.wantLog)
+		})
+	}
+}
+
 func TestBrowserInvalidInitConfig(t *testing.T) {
 	t.Parallel()
 

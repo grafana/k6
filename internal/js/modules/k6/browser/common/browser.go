@@ -154,6 +154,10 @@ func (b *Browser) connect() error {
 		return fmt.Errorf("connecting to browser DevTools URL: %w", err)
 	}
 
+	// Deliberately not marked as unreachable anywhere below it: the browser
+	// answered, and this fails on local setup such as creating the downloads
+	// directory. Connection marks the failures that are the browser not
+	// answering, so nothing here needs to.
 	defaultContext, err := NewBrowserContext(b.vuCtx, b, "", DefaultBrowserContextOptions(), b.logger)
 	if err != nil {
 		return fmt.Errorf("browser connect: %w", err)

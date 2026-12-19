@@ -359,7 +359,10 @@ func TestOutputGetStatusRun(t *testing.T) {
 	t.Run("WithDependencyAbortReason", func(t *testing.T) {
 		t.Parallel()
 		o := Output{}
-		err := errext.NewDependencyInterrupt("remote browser unreachable")
+		err := &errext.InterruptError{
+			Reason:    "remote browser unreachable",
+			AbortedBy: errext.AbortedByDependency,
+		}
 		assert.Equal(t, cloudapi.RunStatusAbortedSystem, o.getRunStatus(err))
 		assert.NotEqual(t, cloudapi.RunStatusAbortedUser, o.getRunStatus(err))
 	})
