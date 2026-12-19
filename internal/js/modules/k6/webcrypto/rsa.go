@@ -1,6 +1,7 @@
 package webcrypto
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -44,6 +45,10 @@ func newRsaHashedKeyGenParams(
 	if !ok {
 		return nil, NewError(OperationError, "publicExponent is not a byte array")
 	}
+
+	// The exponent shares memory with the script's buffer, and the key is generated later
+	// in another goroutine, so copy it now.
+	publicExponent = bytes.Clone(publicExponent)
 
 	hash, err := extractHash(rt, params)
 	if err != nil {
