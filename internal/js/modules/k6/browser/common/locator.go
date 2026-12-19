@@ -589,6 +589,12 @@ func (l *Locator) SelectOption(values []any, opts *FrameSelectOptionOptions) ([]
 	return v, nil
 }
 
+// SetInputFiles sets the files on the single input matched by this locator.
+func (l *Locator) SetInputFiles(files *Files, opts *FrameSetInputFilesOptions) error {
+	opts.Strict = true
+	return l.frame.SetInputFiles(l.selector, files, opts)
+}
+
 // Press the given key on the element found that matches the locator's
 // selector with strict mode on.
 func (l *Locator) Press(key string, opts *FramePressOptions) error {
