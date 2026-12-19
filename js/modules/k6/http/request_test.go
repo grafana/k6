@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -1394,6 +1395,123 @@ func TestRequestFormBodyEncoding(t *testing.T) {
 		assert.Equal(t, logrus.WarnLevel, logEntry.Level)
 		assert.Contains(t, logEntry.Message, "cannot urlencode a nested")
 	})
+}
+
+// TestRequestMultipartBodyEncoding verifies how JS object bodies that contain
+// a file and so get encoded as multipart/form-data handle array values. They
+// must be sent as repeated fields, the same way the urlencoded form does.
+func TestRequestMultipartBodyEncoding(t *testing.T) {
+	t.Parallel()
+	ts := newTestCase(t)
+	tb := ts.tb
+	rt := ts.runtime.VU.Runtime()
+	sr := tb.Replacer.Replace
+
+	type received struct {
+		Fields map[string][]string
+		Files  map[string][]string
+	}
+
+	// The handler reports the form fields and the file names it received. The
+	// order of the parts in the body is not deterministic, but the order of
+	// the values of a repeated field is.
+	tb.Mux.HandleFunc("/post-multipart", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		got := received{Fields: r.MultipartForm.Value, Files: map[string][]string{}}
+		for name, headers := range r.MultipartForm.File {
+			for _, h := range headers {
+				got.Files[name] = append(got.Files[name], h.Filename)
+			}
+		}
+		if err := json.NewEncoder(w).Encode(got); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	}))
+
+	testCases := []struct {
+		name     string
+		body     string
+		expected received
+		warning  bool
+	}{
+		{
+			name: "scalar fields",
+			body: `{a: "a", b: 2, f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"a": {"a"}, "b": {"2"}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+		},
+		{
+			name: "array with one element",
+			body: `{a: ["a"], f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"a": {"a"}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+		},
+		{
+			name: "arrays are sent as repeated fields next to scalar fields",
+			body: `{a: ["a", "b", "c"], b: "d", c: [1, 2], f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"a": {"a", "b", "c"}, "b": {"d"}, "c": {"1", "2"}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+		},
+		{
+			name: "null inside an array is sent as an empty value",
+			body: `{a: ["one", null], f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"a": {"one", ""}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+		},
+		{
+			name: "empty array is not sent",
+			body: `{a: [], b: "b", f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"b": {"b"}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+		},
+		{
+			name: "arrays of objects are sent as empty values and log a warning",
+			body: `{a: [{x: 1}, {y: 2}], f: http.file("x", "f.txt")}`,
+			expected: received{
+				Fields: map[string][]string{"a": {"", ""}},
+				Files:  map[string][]string{"f": {"f.txt"}},
+			},
+			warning: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts.hook.Reset()
+			v, err := rt.RunString(sr(`
+				var res = http.post("HTTPBIN_URL/post-multipart", ` + tc.body + `);
+				if (res.status != 200) { throw new Error("wrong status: " + res.status + " " + res.body); }
+				res.body;
+			`))
+			require.NoError(t, err)
+
+			var got received
+			require.NoError(t, json.Unmarshal([]byte(v.String()), &got))
+			assert.Equal(t, tc.expected, got)
+
+			logEntry := ts.hook.LastEntry()
+			if !tc.warning {
+				assert.Nil(t, logEntry)
+				return
+			}
+			require.NotNil(t, logEntry)
+			assert.Equal(t, logrus.WarnLevel, logEntry.Level)
+			assert.Contains(t, logEntry.Message, "cannot urlencode a nested")
+		})
+	}
 }
 
 func TestRequestCancellation(t *testing.T) {
