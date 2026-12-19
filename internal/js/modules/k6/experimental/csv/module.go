@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/data"
 
@@ -336,11 +337,13 @@ func newParserOptionsFrom(obj *sobek.Object) (options, error) {
 		delimiter := v.String()
 
 		// A delimiter is gonna be treated as a rune in the Go code, so we need to make sure it's a single character.
-		if len(delimiter) > 1 {
+		// Count characters rather than bytes: an empty string has no first character, and a
+		// non-ASCII character such as '¦' takes more than one byte.
+		if utf8.RuneCountInString(delimiter) != 1 {
 			return options, fmt.Errorf("delimiter must be a single character")
 		}
 
-		options.Delimiter = rune(delimiter[0])
+		options.Delimiter, _ = utf8.DecodeRuneInString(delimiter)
 	}
 
 	if v := obj.Get("skipFirstLine"); v != nil {
