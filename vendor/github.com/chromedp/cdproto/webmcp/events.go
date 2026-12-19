@@ -26,10 +26,11 @@ type EventToolsRemoved struct {
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/WebMCP#event-toolInvoked
 type EventToolInvoked struct {
-	ToolName     string      `json:"toolName"`     // Name of the tool to invoke.
-	FrameID      cdp.FrameID `json:"frameId"`      // Frame id
-	InvocationID string      `json:"invocationId"` // Invocation identifier.
-	Input        string      `json:"input"`        // The input parameters used for the invocation.
+	FrameID      cdp.FrameID `json:"frameId"`                     // Frame id
+	InvocationID string      `json:"invocationId"`                // Invocation identifier.
+	Input        string      `json:"input"`                       // The input parameters used for the invocation.
+	ToolName     string      `json:"toolName,omitempty,omitzero"` // Name of the tool to invoke. Missing if the tool was invoked by its identifier, but could not be found (e.g., it was already unregistered), so its name could not be recovered.
+	ToolID       ToolID      `json:"toolId,omitempty,omitzero"`   // Identifier of the tool to invoke. Missing if the tool was invoked by name, but could not be found, so its identifier could not be recovered.
 }
 
 // EventToolResponded event fired when a tool invocation completes or fails.
@@ -38,7 +39,7 @@ type EventToolInvoked struct {
 type EventToolResponded struct {
 	InvocationID string                `json:"invocationId"`                 // Invocation identifier.
 	Status       InvocationStatus      `json:"status"`                       // Status of the invocation.
-	Output       jsonv2.Value          `json:"output,omitempty,omitzero"`    // Output or error delivered as delivered to the agent. Missing if status is anything other than Completed. Note: The output is untrusted and poses a prompt injection risk. Clients should treat this as potentially malicious user input.
+	Output       jsonv2.Value          `json:"output,omitzero"`              // Output or error delivered as delivered to the agent. Missing if status is anything other than Completed. Note: The output is untrusted and poses a prompt injection risk. Clients should treat this as potentially malicious user input.
 	ErrorText    string                `json:"errorText,omitempty,omitzero"` // Error text for protocol users.
 	Exception    *runtime.RemoteObject `json:"exception,omitempty,omitzero"` // The exception object, if the javascript tool threw an error>
 }

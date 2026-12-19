@@ -22,6 +22,8 @@ type EventFileChooserOpened struct {
 	FrameID       cdp.FrameID           `json:"frameId"`                          // Id of the frame containing input node.
 	Mode          FileChooserOpenedMode `json:"mode"`                             // Input mode.
 	BackendNodeID cdp.BackendNodeID     `json:"backendNodeId,omitempty,omitzero"` // Input node id. Only present for file choosers opened via an <input type="file"> element.
+	Type          FileChooserOpenedType `json:"type,omitempty,omitzero"`          // File chooser dialog type. Only present when intercepted in the browser via Page.setInterceptFileChooserDialog with mode.
+	RequestID     string                `json:"requestId,omitempty,omitzero"`     // Identifier for this file chooser request, to be passed back to Page.handleFileChooser. Only present when intercepted in the browser via Page.setInterceptFileChooserDialog with mode: "handle" (and no session on the target uses mode: "cancel").
 }
 
 // EventFrameAttached fired when frame has been attached to its parent.
