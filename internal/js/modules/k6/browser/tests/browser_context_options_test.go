@@ -48,6 +48,19 @@ func TestBrowserContextOptionsDefaultViewport(t *testing.T) {
 	assert.Equal(t, float64(common.DefaultScreenHeight), viewportSize["height"])
 }
 
+func TestBrowserContextWithoutTouchRejectsTouchscreenTap(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.StartIteration(t)
+	_, err := tb.vu.RunAsync(t, `
+		const context = await browser.newContext({hasTouch: false});
+		const page = await context.newPage();
+		await page.touchscreen.tap(5, 5);
+	`)
+	require.ErrorContains(t, err, "hasTouch must be enabled")
+}
+
 func TestBrowserContextOptionsSetViewport(t *testing.T) {
 	t.Parallel()
 
