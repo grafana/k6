@@ -55,9 +55,9 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.11.1
 	go.uber.org/goleak v1.3.0
-	golang.org/x/crypto v0.61.0
-	golang.org/x/crypto/x509roots/fallback v0.0.0-20261123192653-4dc4fb521066
-	golang.org/x/net v0.64.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261216131220-24b868333c62
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/term v0.49.0
 	golang.org/x/time v0.16.0
