@@ -1,6 +1,3 @@
-// practically none of this work on windows
-//go:build !windows
-
 package tests
 
 import (
@@ -404,6 +401,99 @@ func TestLocator(t *testing.T) {
 				opts.State = common.DOMElementStateDetached
 				lo := p.Locator("#nonExistingElement", nil)
 				require.NoError(t, lo.WaitFor(opts))
+			},
+		},
+		{
+			"Or count", func(_ *testBrowser, p *common.Page) {
+				// 3 <a> elements + 1 <textarea> = 4 total
+				lo, err := p.Locator("a", nil).Or(p.Locator("textarea", nil))
+				require.NoError(t, err)
+
+				n, err := lo.Count()
+				require.NoError(t, err)
+				assert.Equal(t, 4, n)
+			},
+		},
+		{
+			"Or isVisible", func(_ *testBrowser, p *common.Page) {
+				// #link exists, #nonExistent does not -- or yields exactly 1
+				lo, err := p.Locator("#nonExistent", nil).Or(p.Locator("#link", nil))
+				require.NoError(t, err)
+
+				visible, err := lo.IsVisible()
+				require.NoError(t, err)
+				assert.True(t, visible)
+			},
+		},
+		{
+			"Or first element text", func(_ *testBrowser, p *common.Page) {
+				// The first <a> ("Click") comes before <textarea> in DOM order
+				lo, err := p.Locator("textarea", nil).Or(p.Locator("#link", nil))
+				require.NoError(t, err)
+
+				text, err := lo.First().InnerText(common.NewFrameInnerTextOptions(lo.Timeout()))
+				require.NoError(t, err)
+				assert.Equal(t, "Click", text)
+			},
+		},
+		{
+			"Or no match on one side", func(_ *testBrowser, p *common.Page) {
+				// One locator matches nothing, the other matches 1 element
+				lo, err := p.Locator("#nonExistent", nil).Or(p.Locator("#link", nil))
+				require.NoError(t, err)
+
+				n, err := lo.Count()
+				require.NoError(t, err)
+				assert.Equal(t, 1, n)
+			},
+		},
+		{
+			"Or chained three selectors", func(_ *testBrowser, p *common.Page) {
+				lo, err := p.Locator("#linkdbl", nil).
+					Or(p.Locator("#missing", nil))
+				require.NoError(t, err)
+
+				lo, err = lo.Or(p.Locator("#secondParagraph", nil))
+				require.NoError(t, err)
+
+				locators, err := lo.All()
+				require.NoError(t, err)
+				require.Len(t, locators, 2)
+
+				text0, err := locators[0].InnerText(common.NewFrameInnerTextOptions(locators[0].Timeout()))
+				require.NoError(t, err)
+				assert.Equal(t, "Dblclick", text0)
+
+				text1, err := locators[1].InnerText(common.NewFrameInnerTextOptions(locators[1].Timeout()))
+				require.NoError(t, err)
+				assert.Equal(t, "original text", text1)
+			},
+		},
+		{
+			"Or frameLocator on the right is rejected", func(_ *testBrowser, p *common.Page) {
+				fl := p.FrameLocator("#does-not-matter")
+				_, err := p.Locator("#a", nil).Or(fl.Locator("#b", nil))
+				require.ErrorContains(t, err, "combining frameLocator-based locators with or() is not yet supported")
+
+				_, err = fl.Locator("#a", nil).Or(fl.Locator("#b", nil))
+				require.ErrorContains(t, err, "combining frameLocator-based locators with or() is not yet supported")
+			},
+		},
+		{
+			"Or frameLocator on the left is allowed", func(_ *testBrowser, p *common.Page) {
+				fl := p.FrameLocator("#does-not-matter")
+				_, err := fl.Locator("#a", nil).Or(p.Locator("#b", nil))
+				require.NoError(t, err)
+			},
+		},
+		{
+			"Or strict mode violation on click", func(_ *testBrowser, p *common.Page) {
+				// Both match, a strict action must fail.
+				lo, err := p.Locator("#link", nil).Or(p.Locator("#linkdbl", nil))
+				require.NoError(t, err)
+
+				err = lo.Click(common.NewFrameClickOptions(lo.Timeout()))
+				require.ErrorContains(t, err, "strict mode violation")
 			},
 		},
 	}
@@ -880,6 +970,29 @@ func TestSelectOption(t *testing.T) {
 	assert.Equal(t, sobek.Undefined(), got.Result())
 }
 
+func TestTextSelector(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	p := tb.NewPage(nil)
+	require.NoError(t, p.SetContent(`<div><button>Log in</button><span>Sign up</span></div>`, nil))
+
+	tests := []struct {
+		selector string
+		want     int
+	}{
+		{selector: `text=Log in`, want: 1},
+		{selector: `text=log IN`, want: 1}, // unquoted is a case-insensitive substring match
+		{selector: `"Log in"`, want: 1},    // quoted is a strict match
+		{selector: `"log in"`, want: 0},    // strict match is case-sensitive
+	}
+	for _, tt := range tests {
+		count, err := p.Locator(tt.selector, nil).Count()
+		require.NoError(t, err, tt.selector)
+		require.Equal(t, tt.want, count, tt.selector)
+	}
+}
+
 func TestCount(t *testing.T) {
 	t.Parallel()
 
@@ -1124,6 +1237,25 @@ func TestDetachedRetry(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestLocatorHasTextAfterTextChange(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	p := tb.NewPage(nil)
+	require.NoError(t, p.SetContent(`<div id="status">Loading</div>`, nil))
+
+	count, err := p.Locator("#status", &common.LocatorOptions{HasText: "Loading"}).Count()
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+
+	_, err = p.Evaluate(`() => { document.querySelector('#status').textContent = 'Done'; }`)
+	require.NoError(t, err)
+
+	count, err = p.Locator("#status", &common.LocatorOptions{HasText: "Done"}).Count()
+	require.NoError(t, err)
+	require.Equal(t, 1, count, "hasText should match the updated text")
+}
+
 func TestLocatorFilter(t *testing.T) {
 	t.Parallel()
 
@@ -1258,6 +1390,28 @@ func TestLocatorFilter(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 2, count)
 	})
+}
+
+func TestVisibleSelectorPart(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	p := tb.NewPage(nil)
+	require.NoError(t, p.SetContent(`
+		<button>visible</button>
+		<button hidden>hidden 1</button>
+		<button style="display: none">hidden 2</button>
+		<div><span>a</span><span>b</span></div>`,
+		nil,
+	))
+
+	count, err := p.Locator("button >> visible=false", nil).Count()
+	require.NoError(t, err)
+	require.Equal(t, 2, count, "visible=false should match the hidden buttons")
+
+	count, err = p.Locator("div >> visible=true >> span", nil).Count()
+	require.NoError(t, err)
+	require.Equal(t, 2, count, "parts after visible= should be evaluated")
 }
 
 func TestFrameLocatorLocatorOptions(t *testing.T) {
@@ -1682,6 +1836,138 @@ func TestFrameLocator(t *testing.T) {
 		assert.True(t, clicked.(bool), "buttonClicked should be true after click")
 	})
 
+	// test Locator.Or on locators scoped to frames
+	t.Run("or_frame_locator_count", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withFileServer())
+		p := tb.NewPage(nil)
+
+		opts := &common.FrameGotoOptions{
+			Timeout: common.DefaultTimeout,
+		}
+		_, err := p.Goto(tb.staticURL("iframe_test_main.html"), opts)
+		require.NoError(t, err)
+
+		wopts := common.NewFrameWaitForSelectorOptions(p.MainFrame().Timeout())
+		iframe1, err := p.WaitForSelector("iframe[id='iframe1']", wopts)
+		require.NoError(t, err)
+		require.NotNil(t, iframe1)
+
+		frame1, err := iframe1.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame1)
+
+		iframe2, err := frame1.WaitForSelector("iframe[id='iframe2']", common.NewFrameWaitForSelectorOptions(frame1.Timeout()))
+		require.NoError(t, err)
+		require.NotNil(t, iframe2)
+
+		frame2, err := iframe2.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame2)
+
+		miss := frame2.Locator("#k6ContentFrameOrDoesNotExist", nil)
+		hit := frame2.Locator("#button1", nil)
+		combined, err := miss.Or(hit)
+		require.NoError(t, err)
+
+		n, err := combined.Count()
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+	})
+
+	t.Run("or_different_frames_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withFileServer())
+		p := tb.NewPage(nil)
+
+		opts := &common.FrameGotoOptions{
+			Timeout: common.DefaultTimeout,
+		}
+		_, err := p.Goto(tb.staticURL("iframe_test_main.html"), opts)
+		require.NoError(t, err)
+
+		wopts := common.NewFrameWaitForSelectorOptions(p.MainFrame().Timeout())
+		iframe1, err := p.WaitForSelector("iframe[id='iframe1']", wopts)
+		require.NoError(t, err)
+		require.NotNil(t, iframe1)
+
+		frame1, err := iframe1.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame1)
+
+		iframe2, err := frame1.WaitForSelector("iframe[id='iframe2']", common.NewFrameWaitForSelectorOptions(frame1.Timeout()))
+		require.NoError(t, err)
+		require.NotNil(t, iframe2)
+
+		frame2, err := iframe2.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame2)
+
+		_, err = frame1.Locator("#anything", nil).Or(frame2.Locator("#button1", nil))
+		require.ErrorContains(t, err, "combining locators from different frames is not supported")
+	})
+
+	t.Run("or_frameLocator_api_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withFileServer())
+		p := tb.NewPage(nil)
+
+		opts := &common.FrameGotoOptions{
+			Timeout: common.DefaultTimeout,
+		}
+		_, err := p.Goto(tb.staticURL("iframe_test_main.html"), opts)
+		require.NoError(t, err)
+
+		fl := p.FrameLocator("#iframe1")
+		_, err = fl.Locator("#button1", nil).Or(fl.Locator("#missing", nil))
+		require.ErrorContains(t, err, "combining frameLocator-based locators with or() is not yet supported")
+	})
+
+	t.Run("or_frame_locator_click", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withFileServer())
+		p := tb.NewPage(nil)
+
+		opts := &common.FrameGotoOptions{
+			Timeout: common.DefaultTimeout,
+		}
+		_, err := p.Goto(tb.staticURL("iframe_test_main.html"), opts)
+		require.NoError(t, err)
+
+		wopts := common.NewFrameWaitForSelectorOptions(p.MainFrame().Timeout())
+		iframe1, err := p.WaitForSelector("iframe[id='iframe1']", wopts)
+		require.NoError(t, err)
+		require.NotNil(t, iframe1)
+
+		frame1, err := iframe1.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame1)
+
+		iframe2, err := frame1.WaitForSelector("iframe[id='iframe2']", common.NewFrameWaitForSelectorOptions(frame1.Timeout()))
+		require.NoError(t, err)
+		require.NotNil(t, iframe2)
+
+		frame2, err := iframe2.ContentFrame()
+		require.NoError(t, err)
+		require.NotNil(t, frame2)
+
+		miss := frame2.Locator("#k6ContentFrameOrDoesNotExist", nil)
+		hit := frame2.Locator("#button1", nil)
+		combined, err := miss.Or(hit)
+		require.NoError(t, err)
+
+		err = combined.Click(common.NewFrameClickOptions(combined.Timeout()))
+		require.NoError(t, err)
+
+		clicked, err := hit.Evaluate("el => window.buttonClicked")
+		require.NoError(t, err)
+		assert.True(t, clicked.(bool), "buttonClicked should be true after Or locator click")
+	})
+
 	t.Run("comparison_with_contentFrame", func(t *testing.T) {
 		t.Parallel()
 
@@ -1710,4 +1996,58 @@ func TestFrameLocator(t *testing.T) {
 		require.NotNil(t, oldButton)
 		require.NotNil(t, newButton)
 	})
+}
+
+func TestLocatorHasTextSpecialCharacters(t *testing.T) { //nolint:tparallel
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+
+	tb.vu.SetVar(t, "page", &sobek.Object{})
+	_, err := tb.vu.RunAsync(t, `
+		page = await browser.newPage();
+		await page.setContent('<ul>' +
+			'<li>a >> b</li>' +
+			'<li>GET /api/users</li>' +
+			'<li>Status: "Done"</li>' +
+			'<li>Done</li>' +
+			'<li>Not "Done" yet</li>' +
+		'</ul>');
+	`)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		locator string
+		want    int
+	}{
+		{"hasText_separator", `page.locator('li', { hasText: 'a >> b' })`, 1},
+		{"hasText_slashes", `page.locator('li', { hasText: '/api/users' })`, 1},
+		{"hasText_quotes", `page.locator('li', { hasText: '"Done"' })`, 2},
+		{"filter_hasText_separator", `page.locator('li').filter({ hasText: 'a >> b' })`, 1},
+		{"filter_hasText_slashes", `page.locator('li').filter({ hasText: '/api/users' })`, 1},
+		{"filter_hasText_quotes", `page.locator('li').filter({ hasText: '"Done"' })`, 2},
+		{"hasNotText_separator", `page.locator('li', { hasNotText: 'a >> b' })`, 4},
+		{"hasNotText_slashes", `page.locator('li', { hasNotText: '/api/users' })`, 4},
+		{"hasNotText_quotes", `page.locator('li', { hasNotText: '"Done"' })`, 3},
+		{"locator_locator_hasText", `page.locator('ul').locator('li', { hasText: '/api/users' })`, 1},
+		{"frame_locator_hasText", `page.mainFrame().locator('li', { hasText: '/api/users' })`, 1},
+		{"hasText_regex", `page.locator('li', { hasText: /^Done$/ })`, 1},
+		{"hasText_regex_separator", `page.locator('li', { hasText: /a >> b/ })`, 1},
+		{"hasText_regex_quote", `page.locator('li', { hasText: /"Done/, hasNotText: 'yet' })`, 1},
+	}
+	for _, tt := range tests { //nolint:paralleltest
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tb.vu.RunAsync(t, `
+				const want = %d;
+				const got = await %s.count();
+				if (got !== want) {
+					throw new Error('expected ' + want + ' matches, got ' + got);
+				}
+			`, tt.want, tt.locator)
+			require.NoError(t, err)
+		})
+	}
 }

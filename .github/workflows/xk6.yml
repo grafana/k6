@@ -34,10 +34,10 @@ jobs:
       - name: Resolve Go versions
         id: go_versions
         if: matrix.go != 'tip'
-        uses: grafana/k6-ci/.github/actions/go-versions@4437a05286b70dbd87d6bce2bea5220694a40474 # v0.5.2
+        uses: grafana/k6-ci/.github/actions/go-versions@0ba523aa57462044a8b707a0ddedb29a9b1d6d79 # v0.5.5
       - name: Install Go
         if: matrix.go != 'tip'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: ${{ steps.go_versions.outputs.current }}
           check-latest: true
@@ -50,7 +50,14 @@ jobs:
       - name: Install Go tip
         if: matrix.go == 'tip'
         run: |
-          unzip go.zip -d $HOME/sdk
+          # The windows-2025 runner image stopped shipping `unzip` on the Git
+          # bash PATH in 20261207.335.1, so fall back to 7-Zip, which every
+          # GitHub-hosted Windows image provides.
+          if command -v unzip >/dev/null 2>&1; then
+            unzip go.zip -d "$HOME/sdk"
+          else
+            7z x go.zip -o"$HOME/sdk"
+          fi
           echo "GOROOT=$HOME/sdk/gotip" >> "$GITHUB_ENV"
           echo "GOPATH=$HOME/go" >> "$GITHUB_ENV"
           echo "$HOME/go/bin" >> "$GITHUB_PATH"

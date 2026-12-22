@@ -79,7 +79,7 @@ func (l AggregationLastValue) copy() Aggregation { return l }
 func (AggregationLastValue) err() error { return nil }
 
 // AggregationExplicitBucketHistogram is an Aggregation that summarizes a set of
-// measurements as an histogram with explicitly defined buckets.
+// measurements as a histogram with explicitly defined buckets.
 type AggregationExplicitBucketHistogram struct {
 	// Boundaries are the increasing bucket boundary values. Boundary values
 	// define bucket upper bounds. Buckets are exclusive of their lower
@@ -138,7 +138,7 @@ func (h AggregationExplicitBucketHistogram) copy() Aggregation {
 }
 
 // AggregationBase2ExponentialHistogram is an Aggregation that summarizes a set of
-// measurements as an histogram with bucket widths that grow exponentially.
+// measurements as a histogram with bucket widths that grow exponentially.
 type AggregationBase2ExponentialHistogram struct {
 	// MaxSize is the maximum number of buckets to use for the histogram.
 	MaxSize int32
@@ -180,7 +180,10 @@ var errExpoHist = fmt.Errorf("%w: exponential histogram", errAgg)
 // err returns an error for any misconfigured Aggregation.
 func (e AggregationBase2ExponentialHistogram) err() error {
 	if e.MaxScale > expoMaxScale {
-		return fmt.Errorf("%w: max size %d is greater than maximum scale %d", errExpoHist, e.MaxSize, expoMaxScale)
+		return fmt.Errorf("%w: max scale %d is greater than maximum scale %d", errExpoHist, e.MaxScale, expoMaxScale)
+	}
+	if e.MaxScale < expoMinScale {
+		return fmt.Errorf("%w: max scale %d is less than minimum scale %d", errExpoHist, e.MaxScale, expoMinScale)
 	}
 	if e.MaxSize <= 0 {
 		return fmt.Errorf("%w: max size %d is less than or equal to zero", errExpoHist, e.MaxSize)

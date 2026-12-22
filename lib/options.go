@@ -10,6 +10,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 
 	"gopkg.in/guregu/null.v3"
 
@@ -274,6 +275,9 @@ type Options struct {
 	// Should all HTTP requests and responses be logged (excluding body)?
 	HTTPDebug null.String `json:"httpDebug" envconfig:"K6_HTTP_DEBUG"`
 
+	// Should credential headers be masked in the HTTP debug output?
+	HTTPDebugRedact null.Bool `json:"httpDebugRedact" envconfig:"K6_HTTP_DEBUG_REDACT"`
+
 	// Accept invalid or untrusted TLS certificates.
 	InsecureSkipTLSVerify null.Bool `json:"insecureSkipTLSVerify" envconfig:"K6_INSECURE_SKIP_TLS_VERIFY"`
 
@@ -449,6 +453,9 @@ func (o Options) Apply(opts Options) Options {
 	if opts.HTTPDebug.Valid {
 		o.HTTPDebug = opts.HTTPDebug
 	}
+	if opts.HTTPDebugRedact.Valid {
+		o.HTTPDebugRedact = opts.HTTPDebugRedact
+	}
 	if opts.InsecureSkipTLSVerify.Valid {
 		o.InsecureSkipTLSVerify = opts.InsecureSkipTLSVerify
 	}
@@ -584,6 +591,12 @@ func (o Options) ForEachSpecified(structTag string, callback func(key string, va
 			}
 		case reflect.Slice:
 			shouldCall = fieldVal.Len() > 0
+			if raw, ok := value.(json.RawMessage); ok && shouldCall {
+				var decoded any
+				if err := json.Unmarshal(raw, &decoded); err == nil {
+					value = decoded
+				}
+			}
 		case reflect.Map:
 			shouldCall = fieldVal.Len() > 0
 		case reflect.Pointer:
@@ -597,6 +610,7 @@ func (o Options) ForEachSpecified(structTag string, callback func(key string, va
 			if !ok {
 				key = fieldType.Name
 			}
+			key, _, _ = strings.Cut(key, ",")
 
 			callback(key, value)
 		}

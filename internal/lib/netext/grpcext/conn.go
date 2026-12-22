@@ -12,6 +12,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"go.k6.io/k6/v2/internal/lib/netext/httpdebug"
 	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/metrics"
 
@@ -76,6 +77,7 @@ type clientConnCloser interface {
 type Conn struct {
 	raw   clientConnCloser
 	types *protoregistry.Types
+	addr  string
 }
 
 // DefaultOptions generates an option set
@@ -103,6 +105,7 @@ func Dial(ctx context.Context, addr string, types *protoregistry.Types, options 
 	return &Conn{
 		raw:   conn,
 		types: types,
+		addr:  addr,
 	}, nil
 }
 
@@ -113,7 +116,10 @@ func (c *Conn) Reflect(ctx context.Context) (*descriptorpb.FileDescriptorSet, er
 }
 
 // HealthCheck executes a unary gRPC healthcheck Check call.
-func (c *Conn) HealthCheck(ctx context.Context, svc string) (*HealthCheckResponse, error) {
+func (c *Conn) HealthCheck(
+	ctx context.Context, svc string, tagsAndMeta *metrics.TagsAndMeta,
+) (*HealthCheckResponse, error) {
+	ctx = withRPCState(ctx, &rpcState{tagsAndMeta: tagsAndMeta, addr: c.addr})
 	healthClient := healthpb.NewHealthClient(c.raw)
 	res, err := healthClient.Check(ctx, &healthpb.HealthCheckRequest{Service: svc})
 	if err != nil {
@@ -153,7 +159,7 @@ func (c *Conn) Invoke(
 		return nil, fmt.Errorf("unable to serialise request object to protocol buffer: %w", err)
 	}
 
-	ctx = withRPCState(ctx, &rpcState{tagsAndMeta: req.TagsAndMeta})
+	ctx = withRPCState(ctx, &rpcState{tagsAndMeta: req.TagsAndMeta, addr: c.addr})
 
 	var resp *dynamicpb.Message
 	if req.DiscardResponseMessage {
@@ -178,19 +184,7 @@ func (c *Conn) Invoke(
 	marshaler := protojson.MarshalOptions{EmitUnpopulated: true, Resolver: c.types}
 
 	if err != nil {
-		sterr := status.Convert(err)
-		response.Status = sterr.Code()
-
-		// (rogchap) when you access a JSON property in Sobek, you are actually accessing the underling
-		// Go type (struct, map, slice etc); because these are dynamic messages the Unmarshaled JSON does
-		// not map back to a "real" field or value (as a normal Go type would). If we don't marshal and then
-		// unmarshal back to a map, you will get "undefined" when accessing JSON properties, even when
-		// JSON.Stringify() shows the object to be correctly present.
-
-		raw, _ := marshaler.Marshal(sterr.Proto())
-		errMsg := make(map[string]any)
-		_ = json.Unmarshal(raw, &errMsg)
-		response.Error = errMsg
+		response.Status, response.Error = convertInvokeError(err, c.types)
 	}
 
 	if resp != nil && !req.DiscardResponseMessage {
@@ -204,6 +198,90 @@ func (c *Conn) Invoke(
 	return &response, nil
 }
 
+// combinedResolver checks user-loaded types first, then falls back to the global registry.
+// This ensures both standard Google types (google.rpc.ErrorInfo, etc.) and user-defined
+// types loaded via client.load() are resolved correctly when marshaling error details.
+type combinedResolver struct {
+	user *protoregistry.Types
+}
+
+func (r combinedResolver) FindMessageByName(msg protoreflect.FullName) (protoreflect.MessageType, error) {
+	if r.user == nil {
+		return protoregistry.GlobalTypes.FindMessageByName(msg)
+	}
+	if t, err := r.user.FindMessageByName(msg); err == nil {
+		return t, nil
+	}
+	return protoregistry.GlobalTypes.FindMessageByName(msg)
+}
+
+func (r combinedResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	if r.user == nil {
+		return protoregistry.GlobalTypes.FindMessageByURL(url)
+	}
+	if t, err := r.user.FindMessageByURL(url); err == nil {
+		return t, nil
+	}
+	return protoregistry.GlobalTypes.FindMessageByURL(url)
+}
+
+func (r combinedResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	if r.user == nil {
+		return protoregistry.GlobalTypes.FindExtensionByName(field)
+	}
+	if t, err := r.user.FindExtensionByName(field); err == nil {
+		return t, nil
+	}
+	return protoregistry.GlobalTypes.FindExtensionByName(field)
+}
+
+func (r combinedResolver) FindExtensionByNumber(
+	msg protoreflect.FullName, field protoreflect.FieldNumber,
+) (protoreflect.ExtensionType, error) {
+	if r.user == nil {
+		return protoregistry.GlobalTypes.FindExtensionByNumber(msg, field)
+	}
+	if t, err := r.user.FindExtensionByNumber(msg, field); err == nil {
+		return t, nil
+	}
+	return protoregistry.GlobalTypes.FindExtensionByNumber(msg, field)
+}
+
+// convertInvokeError converts a gRPC invocation error into a status code and
+// a JSON-serializable error map. Rich error details from the
+// grpc-status-details-bin trailer are already parsed by grpc-go on the client
+// side, so status.Convert(err) carries them.
+func convertInvokeError(err error, userTypes *protoregistry.Types) (codes.Code, map[string]any) {
+	sterr := status.Convert(err)
+
+	// (rogchap) when you access a JSON property in Sobek, you are actually accessing the underling
+	// Go type (struct, map, slice etc); because these are dynamic messages the Unmarshaled JSON does
+	// not map back to a "real" field or value (as a normal Go type would). If we don't marshal and then
+	// unmarshal back to a map, you will get "undefined" when accessing JSON properties, even when
+	// JSON.Stringify() shows the object to be correctly present.
+
+	// combinedResolver checks user-loaded types first, then falls back to the global registry,
+	// so both standard Google types and user-defined types in error details are resolved correctly.
+	errorMarshaler := protojson.MarshalOptions{EmitUnpopulated: true, Resolver: combinedResolver{user: userTypes}}
+	raw, err := errorMarshaler.Marshal(sterr.Proto())
+	if err != nil {
+		return sterr.Code(), map[string]any{
+			"code":    int32(sterr.Code()), //nolint:gosec // gRPC codes are 0-16, always within int32 range
+			"message": sterr.Message(),
+			"details": []any{},
+		}
+	}
+	errMsg := make(map[string]any)
+	if err = json.Unmarshal(raw, &errMsg); err != nil {
+		return sterr.Code(), map[string]any{
+			"code":    int32(sterr.Code()), //nolint:gosec // gRPC codes are 0-16, always within int32 range
+			"message": sterr.Message(),
+			"details": []any{},
+		}
+	}
+	return sterr.Code(), errMsg
+}
+
 // NewStream creates a new gRPC stream.
 func (c *Conn) NewStream(
 	ctx context.Context,
@@ -212,7 +290,7 @@ func (c *Conn) NewStream(
 ) (*Stream, error) {
 	ctx = metadata.NewOutgoingContext(ctx, req.Metadata)
 
-	ctx = withRPCState(ctx, &rpcState{tagsAndMeta: req.TagsAndMeta})
+	ctx = withRPCState(ctx, &rpcState{tagsAndMeta: req.TagsAndMeta, addr: c.addr})
 
 	stream, err := c.raw.NewStream(ctx, &grpc.StreamDesc{
 		StreamName:    string(req.MethodDescriptor.Name()),
@@ -252,9 +330,17 @@ func (statsHandler) HandleConn(context.Context, grpcstats.ConnStats) {
 	// noop
 }
 
-// TagRPC implements the grpcstats.Handler interface
-func (statsHandler) TagRPC(ctx context.Context, _ *grpcstats.RPCTagInfo) context.Context {
-	// noop
+// TagRPC implements the grpcstats.Handler interface. With tracing enabled, it starts the span
+// of the RPCs of the script, ended on their End stats.
+func (h statsHandler) TagRPC(ctx context.Context, info *grpcstats.RPCTagInfo) context.Context {
+	// The RPCs made by k6 itself, e.g. the reflection ones, have no RPC state, and aren't traced.
+	stateRPC := getRPCState(ctx)
+	if stateRPC == nil {
+		return ctx
+	}
+	if state := h.getState(); state != nil && state.Tracer != nil {
+		ctx = startSpan(ctx, state.Tracer, info.FullMethodName, stateRPC)
+	}
 	return ctx
 }
 
@@ -273,6 +359,7 @@ func (h statsHandler) HandleRPC(ctx context.Context, stat grpcstats.RPCStats) {
 
 	switch s := stat.(type) {
 	case *grpcstats.OutHeader:
+		setPeerAttributes(ctx, s.RemoteAddr)
 		// TODO: figure out something better, e.g. via TagConn() or TagRPC()?
 		if state.Options.SystemTags.Has(metrics.TagIP) && s.RemoteAddr != nil {
 			if ip, _, err := net.SplitHostPort(s.RemoteAddr.String()); err == nil {
@@ -293,25 +380,25 @@ func (h statsHandler) HandleRPC(ctx context.Context, stat grpcstats.RPCStats) {
 			Metadata: stateRPC.tagsAndMeta.Metadata,
 			Value:    metrics.D(s.EndTime.Sub(s.BeginTime)),
 		})
+		endSpan(ctx, s.Error)
 	}
 
 	// (rogchap) Re-using --http-debug flag as gRPC is technically still HTTP
 	if state.Options.HTTPDebug.String != "" {
 		logger := state.Logger.WithField("source", "http-debug")
-		httpDebugOption := state.Options.HTTPDebug.String
-		DebugStat(logger, stat, httpDebugOption)
+		DebugStat(logger, stat, state.Options.HTTPDebug.String, state.Options.HTTPDebugRedact.Bool)
 	}
 }
 
 // DebugStat prints debugging information based on RPCStats.
-func DebugStat(logger logrus.FieldLogger, stat grpcstats.RPCStats, httpDebugOption string) {
+func DebugStat(logger logrus.FieldLogger, stat grpcstats.RPCStats, httpDebugOption string, redact bool) {
 	switch s := stat.(type) {
 	case *grpcstats.OutHeader:
 		logger.Infof("Out Header:\nFull Method: %s\nRemote Address: %s\n%s\n",
-			s.FullMethod, s.RemoteAddr, formatMetadata(s.Header))
+			s.FullMethod, s.RemoteAddr, formatMetadata(s.Header, redact))
 	case *grpcstats.OutTrailer:
 		if len(s.Trailer) > 0 {
-			logger.Infof("Out Trailer:\n%s\n", formatMetadata(s.Trailer))
+			logger.Infof("Out Trailer:\n%s\n", formatMetadata(s.Trailer, redact))
 		}
 	case *grpcstats.OutPayload:
 		if httpDebugOption == "full" {
@@ -320,11 +407,11 @@ func DebugStat(logger logrus.FieldLogger, stat grpcstats.RPCStats, httpDebugOpti
 		}
 	case *grpcstats.InHeader:
 		if len(s.Header) > 0 {
-			logger.Infof("In Header:\nWire Length: %d\n%s\n", s.WireLength, formatMetadata(s.Header))
+			logger.Infof("In Header:\nWire Length: %d\n%s\n", s.WireLength, formatMetadata(s.Header, redact))
 		}
 	case *grpcstats.InTrailer:
 		if len(s.Trailer) > 0 {
-			logger.Infof("In Trailer:\nWire Length: %d\n%s\n", s.WireLength, formatMetadata(s.Trailer))
+			logger.Infof("In Trailer:\nWire Length: %d\n%s\n", s.WireLength, formatMetadata(s.Trailer, redact))
 		}
 	case *grpcstats.InPayload:
 		if httpDebugOption == "full" {
@@ -334,9 +421,19 @@ func DebugStat(logger logrus.FieldLogger, stat grpcstats.RPCStats, httpDebugOpti
 	}
 }
 
-func formatMetadata(md metadata.MD) string {
+func formatMetadata(md metadata.MD, redact bool) string {
 	var sb strings.Builder
 	for k, v := range md {
+		if redact && httpdebug.IsSensitive(k) {
+			redacted := make([]string, len(v))
+			for i, value := range v {
+				if value != "" {
+					value = httpdebug.RedactValue(k, value)
+				}
+				redacted[i] = value
+			}
+			v = redacted
+		}
 		sb.WriteString(k)
 		sb.WriteString(": ")
 		sb.WriteString(strings.Join(v, ", "))
@@ -374,6 +471,8 @@ var ctxKeyRPCState = contextKey("rpcState") //nolint:gochecknoglobals
 
 type rpcState struct {
 	tagsAndMeta *metrics.TagsAndMeta
+	// addr is the target of the connection, e.g. host:port.
+	addr string
 }
 
 func withRPCState(ctx context.Context, rpcState *rpcState) context.Context {
