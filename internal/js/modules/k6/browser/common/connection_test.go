@@ -621,6 +621,14 @@ func TestMarkDialFailure(t *testing.T) {
 			err:             errors.New("malformed ws or wss URL"),
 			wantUnreachable: false,
 		},
+		{
+			// k6 stopped it, so the browser never got the chance to answer.
+			// The dialer reports this as a network error, so it has to be
+			// recognised before that check.
+			name:            "k6 cancelled the dial",
+			err:             &net.OpError{Op: "dial", Err: context.Canceled},
+			wantUnreachable: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -633,6 +641,27 @@ func TestMarkDialFailure(t *testing.T) {
 			assert.Equal(t, tt.err.Error(), got.Error(), "the message must not change")
 		})
 	}
+}
+
+// A dial k6 stopped itself says nothing about the browser, which never got the
+// chance to answer. The dialer reports a cancelled dial as a network error, the
+// same shape as nothing listening, so this is checked against a real cancelled
+// dial rather than a hand-built error.
+func TestNewConnectionDoesNotMarkADialItCancelled(t *testing.T) {
+	t.Parallel()
+
+	// Somewhere that would otherwise be refused, so a failure to recognise the
+	// cancellation would show up as the browser being unavailable.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	conn, err := NewConnection(ctx, "ws://127.0.0.1:1/devtools/browser/x", log.NewNullLogger(), nil)
+
+	require.Error(t, err)
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, context.Canceled, "the dial must have been cancelled, not refused")
+	assert.False(t, IsUnreachable(err),
+		"k6 stopped the dial, so nothing is known about the browser; got %v", err)
 }
 
 // A browser whose process is alive but wedged takes the connection and then

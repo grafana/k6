@@ -165,6 +165,12 @@ func markDialFailure(connErr error, response *http.Response) error {
 	)
 
 	switch {
+	case errors.Is(connErr, context.Canceled):
+		// k6 stopped the dial itself, as it does when a run is shutting down,
+		// so the browser was never given the chance to answer and nothing is
+		// known about it. This has to be tested before the network error below,
+		// because a cancelled dial is reported as one.
+		return connErr
 	case errors.As(connErr, &addrErr):
 		// The address cannot name a destination, as an out-of-range port
 		// cannot, so nothing was contacted and nothing is known about the
