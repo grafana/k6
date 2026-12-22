@@ -2,6 +2,7 @@ package webcrypto
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"strconv"
 
@@ -45,18 +46,11 @@ func (c *Crypto) GetRandomValues(typedArray sobek.Value) sobek.Value {
 		panic(c.vu.Runtime().NewTypeError("typedArray parameter is required"))
 	}
 
-	acceptedTypes := []JSType{
-		Int8ArrayConstructor,
-		Uint8ArrayConstructor,
-		Uint8ClampedArrayConstructor,
-		Int16ArrayConstructor,
-		Uint16ArrayConstructor,
-		Int32ArrayConstructor,
-		Uint32ArrayConstructor,
-	}
-
 	// 1.
-	if !IsInstanceOf(c.vu.Runtime(), typedArray, acceptedTypes...) {
+	// The element width also decides how many random bytes each element needs,
+	// so look it up here rather than only checking that the type is accepted.
+	elementSize, accepted := randomValuesElementSize(c.vu.Runtime(), typedArray)
+	if !accepted {
 		common.Throw(c.vu.Runtime(), NewError(TypeMismatchError, "typedArray parameter isn't a TypedArray instance"))
 	}
 
@@ -90,18 +84,37 @@ func (c *Crypto) GetRandomValues(typedArray sobek.Value) sobek.Value {
 	// Create a buffer of a matching size and fill
 	// it with random values.
 	//
+	// The specification overwrites the array's whole underlying buffer, so the
+	// buffer holds one element's worth of bytes per element, not one byte.
+	//
 	// We use crypto/rand.Read() here as it will use /dev/urandom or
 	// an equivalent on Unix-like systems, and CryptGenRandom()
 	// on Windows. This is the recommended way to generate random
 	// by the specification.
-	randomValues := make([]byte, objLength)
+	randomValues := make([]byte, objLength*elementSize)
 	_, err := rand.Read(randomValues)
 	if err != nil {
 		common.Throw(c.vu.Runtime(), err)
 	}
 
 	for i := range objLength {
-		err := obj.Set(strconv.FormatInt(i, 10), randomValues[i])
+		element := randomValues[i*elementSize : (i+1)*elementSize]
+
+		// Assembling the element from its bytes keeps all of its bits random.
+		// Assigning a value that doesn't fit the array's element type wraps it
+		// the way an assignment in a script would, so the signed arrays get
+		// their share of negative values.
+		var value uint32
+		switch elementSize {
+		case 1:
+			value = uint32(element[0])
+		case 2:
+			value = uint32(binary.LittleEndian.Uint16(element))
+		default:
+			value = binary.LittleEndian.Uint32(element)
+		}
+
+		err := obj.Set(strconv.FormatInt(i, 10), value)
 		if err != nil {
 			common.Throw(c.vu.Runtime(), err)
 		}
@@ -114,6 +127,22 @@ func (c *Crypto) GetRandomValues(typedArray sobek.Value) sobek.Value {
 
 // MaxRandomValues is the maximum number of random values that can be generated
 const maxRandomValuesLength = 65536
+
+// randomValuesElementSize returns the size in bytes of one element of the given
+// typed array, and whether getRandomValues() accepts that array at all. The
+// specification accepts the integer typed arrays only.
+func randomValuesElementSize(rt *sobek.Runtime, v sobek.Value) (int64, bool) {
+	switch {
+	case IsInstanceOf(rt, v, Int8ArrayConstructor, Uint8ArrayConstructor, Uint8ClampedArrayConstructor):
+		return 1, true
+	case IsInstanceOf(rt, v, Int16ArrayConstructor, Uint16ArrayConstructor):
+		return 2, true
+	case IsInstanceOf(rt, v, Int32ArrayConstructor, Uint32ArrayConstructor):
+		return 4, true
+	default:
+		return 0, false
+	}
+}
 
 // RandomUUID returns a [RFC4122] compliant v4 UUID string.
 //
