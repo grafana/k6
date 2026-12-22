@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/contrib/bridges/otellogrus"
@@ -26,6 +28,9 @@ import (
 const (
 	otelLogsPath            = "/v1/logs"
 	defaultOtelFlushTimeout = 4 * time.Second
+	// otelMsgMaxSize matches Loki's default 1MB message cap (in Unicode code points / runes).
+	// TODO: consider moving to log.go and have it re-used by Loki output.
+	otelMsgMaxSize = 1024 * 1024
 )
 
 // fallbackExporter logs export errors to the fallback logger instead of returning them to the
@@ -72,8 +77,10 @@ type otelHook struct {
 	flushTimeout time.Duration
 }
 
-// Fire normalizes typed-nil error values in entry.Data before forwarding to
-// otellogrus.Hook, which otherwise calls Error() on them and can panic.
+// Fire normalizes typed-nil error values in entry.Data and truncates oversized messages on a
+// shallow copy of entry before forwarding to otellogrus.Hook. (Without normalization,
+// `otellogrus.Hook` calls Error() on typed-nil errors and can panic.)
+// Other hooks and outputs continue to see the original entry.
 func (h *otelHook) Fire(entry *logrus.Entry) error {
 	var data logrus.Fields
 	for k, v := range entry.Data {
@@ -85,12 +92,64 @@ func (h *otelHook) Fire(entry *logrus.Entry) error {
 		}
 		data[k] = nil
 	}
-	if data != nil {
+
+	msg, truncated := truncateLogMessage(entry.Message, otelMsgMaxSize)
+	if data != nil || truncated {
 		cloned := *entry
-		cloned.Data = data
+		if data != nil {
+			cloned.Data = data
+		}
+		cloned.Message = msg
 		entry = &cloned
 	}
 	return h.Hook.Fire(entry)
+}
+
+// truncateLogMessage caps msg to maxSize Unicode code points (runes), matching Loki's msgMaxSize
+// semantics: when the rune count exceeds maxSize, the first and last maxSize/2 runes are retained
+// around "... omitting <runeCount-maxSize> characters ...". The returned string is freshly built
+// so the original oversized backing string is not retained, and the full message is never
+// converted to []rune. Because the omission marker is inserted between the retained head and tail,
+// the truncated result can exceed maxSize runes for small limits (and by the marker's length in
+// general).
+// TODO: consider moving to log.go and have it re-used by Loki output.
+func truncateLogMessage(msg string, maxSize int) (string, bool) {
+	if maxSize <= 0 || len(msg) <= maxSize {
+		return msg, false
+	}
+
+	runeCount := utf8.RuneCountInString(msg)
+	if runeCount <= maxSize {
+		return msg, false
+	}
+
+	half := maxSize / 2
+	headEnd := 0
+	for range half {
+		_, size := utf8.DecodeRuneInString(msg[headEnd:])
+		headEnd += size
+	}
+	tailStart := len(msg)
+	for range half {
+		_, size := utf8.DecodeLastRuneInString(msg[:tailStart])
+		tailStart -= size
+	}
+
+	var numBuf [20]byte
+	omitted := strconv.AppendInt(numBuf[:0], int64(runeCount-maxSize), 10)
+
+	const (
+		omitPrefix = "... omitting "
+		omitSuffix = " characters ..."
+	)
+	var b strings.Builder
+	b.Grow(headEnd + len(omitPrefix) + len(omitted) + len(omitSuffix) + (len(msg) - tailStart))
+	b.WriteString(msg[:headEnd])
+	b.WriteString(omitPrefix)
+	b.Write(omitted)
+	b.WriteString(omitSuffix)
+	b.WriteString(msg[tailStart:])
+	return b.String(), true
 }
 
 func isTypedNilError(v any) bool {

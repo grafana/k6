@@ -1,15 +1,18 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -458,4 +461,132 @@ func TestOtelInvalidConfig(t *testing.T) {
 		_, err := OtelFromConfigLine(logrus.New(), tc.line, nil)
 		assert.ErrorContains(t, err, tc.wantErr, tc.line)
 	}
+}
+
+func TestTruncateLogMessage(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		msg           string
+		maxSize       int
+		want          string
+		wantTruncated bool
+	}{
+		{
+			name:    "below limit",
+			msg:     "hello",
+			maxSize: 10,
+			want:    "hello",
+		},
+		{
+			name:    "exact ASCII boundary",
+			msg:     "123456",
+			maxSize: 6,
+			want:    "123456",
+		},
+		{
+			name:          "one over ASCII boundary",
+			msg:           "1234567",
+			maxSize:       6,
+			want:          "123... omitting 1 characters ...567",
+			wantTruncated: true,
+		},
+		{
+			name:    "unicode exact rune boundary with byte length over limit",
+			msg:     "🎉🔥🚀✨",
+			maxSize: 4,
+			want:    "🎉🔥🚀✨",
+		},
+		{
+			name:          "unicode emoji over limit preserves valid UTF-8",
+			msg:           "🎉🔥🚀✨🌟",
+			maxSize:       4,
+			want:          "🎉🔥... omitting 1 characters ...✨🌟",
+			wantTruncated: true,
+		},
+		{
+			name:    "1MB limit boundary unchanged",
+			msg:     strings.Repeat("a", otelMsgMaxSize),
+			maxSize: otelMsgMaxSize,
+			want:    strings.Repeat("a", otelMsgMaxSize),
+		},
+		{
+			name:          "1MB limit exceeded by one",
+			msg:           "H" + strings.Repeat("x", otelMsgMaxSize-1) + "T",
+			maxSize:       otelMsgMaxSize,
+			want:          "H" + strings.Repeat("x", otelMsgMaxSize/2-1) + "... omitting 1 characters ..." + strings.Repeat("x", otelMsgMaxSize/2-1) + "T",
+			wantTruncated: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, truncated := truncateLogMessage(tc.msg, tc.maxSize)
+			assert.Equal(t, tc.wantTruncated, truncated)
+			assert.Equal(t, tc.want, got)
+			assert.True(t, utf8.ValidString(got))
+		})
+	}
+}
+
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
+func TestOtelMsgTruncationAndPreservation(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+
+	requests := make(chan *collector.ExportLogsServiceRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+
+		req := new(collector.ExportLogsServiceRequest)
+		assert.NoError(t, proto.Unmarshal(body, req))
+
+		requests <- req
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer server.Close()
+
+	var outBuf bytes.Buffer
+	logger := logrus.New()
+	logger.SetOutput(&outBuf)
+
+	otelHook, err := OtelFromConfigLine(logger, "otel="+server.URL, nil)
+	require.NoError(t, err)
+	otherHook := test.NewLocal(logger)
+	// Register otelHook before otherHook so any accidental mutation of entry would leak to otherHook.
+	logger.Hooks = make(logrus.LevelHooks)
+	logger.AddHook(otelHook)
+	logger.AddHook(otherHook)
+
+	fullMsg := "HEAD" + strings.Repeat("x", otelMsgMaxSize) + "TAIL" // otelMsgMaxSize + 8 runes
+	var typedNil *url.Error
+	require.NotPanics(t, func() {
+		logger.WithError(typedNil).WithField("source", "console").Info(fullMsg)
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	otelHook.Listen(ctx)
+
+	require.Len(t, requests, 1)
+	records := (<-requests).GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()
+	require.Len(t, records, 1)
+
+	gotBody := records[0].GetBody().GetStringValue()
+	assert.True(t, strings.HasPrefix(gotBody, "HEAD"))
+	assert.True(t, strings.HasSuffix(gotBody, "TAIL"))
+	assert.Contains(t, gotBody, "... omitting 8 characters ...")
+	source, ok := findAttr(records[0].GetAttributes(), "source")
+	require.True(t, ok)
+	assert.Equal(t, "console", source)
+
+	// Other hooks and logger output must still observe the original unmodified entry.
+	require.Len(t, otherHook.Entries, 1)
+	assert.Equal(t, fullMsg, otherHook.Entries[0].Message)
+	assert.Equal(t, "console", otherHook.Entries[0].Data["source"])
+	assert.Equal(t, typedNil, otherHook.Entries[0].Data[logrus.ErrorKey])
+	assert.Contains(t, outBuf.String(), fullMsg)
 }
