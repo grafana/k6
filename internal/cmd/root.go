@@ -358,9 +358,12 @@ func (c *rootCommand) setupLoggers(stop <-chan struct{}) error {
 	}
 
 	var (
-		hook log.AsyncHook
-		err  error
+		hook        log.AsyncHook
+		hookStarted bool
+		remote      bool
+		err         error
 	)
+	defer closeUnusedHook(&hook, &hookStarted)
 
 	loggerForceColors := false // disable color by default
 	switch line := c.globalState.Flags.LogOutput; {
@@ -373,14 +376,14 @@ func (c *rootCommand) setupLoggers(stop <-chan struct{}) error {
 	case line == "none":
 		c.globalState.Logger.SetOutput(io.Discard)
 	case line == "otel" || strings.HasPrefix(line, "otel="):
-		c.loggerIsRemote = true
 		hook, err = log.OtelFromConfigLine(c.globalState.FallbackLogger, line, c.globalState.Env)
 		if err != nil {
 			return err
 		}
+		remote = true
 		c.globalState.Flags.LogFormat = "raw"
 	case strings.HasPrefix(line, "loki"):
-		c.loggerIsRemote = true
+		remote = true
 		hook, err = log.LokiFromConfigLine(c.globalState.FallbackLogger, line)
 		if err != nil {
 			return err
@@ -421,6 +424,8 @@ func (c *rootCommand) setupLoggers(stop <-chan struct{}) error {
 		ctx := context.Background()
 		ctx, cancel = context.WithCancel(ctx)
 		c.setLoggerHook(ctx, hook)
+		c.loggerIsRemote = remote
+		hookStarted = true
 	}
 
 	// Attach the cloud log pusher after the secrets-redaction hook so it only
@@ -439,6 +444,15 @@ func (c *rootCommand) setupLoggers(stop <-chan struct{}) error {
 		_ = w.Close()
 	})
 	return nil
+}
+
+func closeUnusedHook(hook *log.AsyncHook, started *bool) {
+	if *hook == nil || *started {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	(*hook).Listen(ctx)
 }
 
 func setupLogFormat(c *rootCommand, loggerForceColors bool) {

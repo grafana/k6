@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,11 +23,15 @@ import (
 	"go.k6.io/k6/v2/internal/lib/strvals"
 )
 
-const otelLogsPath = "/v1/logs"
+const (
+	otelLogsPath            = "/v1/logs"
+	defaultOtelFlushTimeout = 4 * time.Second
+)
 
 // fallbackExporter logs export errors to the fallback logger instead of returning them to the
 // BatchProcessor, which would otherwise pass them to otel.Handle -> stdlog -> the primary logger
-// and cause an export-error feedback loop. It also counts the records it receives.
+// and cause an export-error feedback loop. It also counts the records whose export has completed
+// before the context was done.
 type fallbackExporter struct {
 	sdklog.Exporter
 	fallback logrus.FieldLogger
@@ -33,9 +39,12 @@ type fallbackExporter struct {
 }
 
 func (e fallbackExporter) Export(ctx context.Context, records []sdklog.Record) error {
-	e.received.Add(uint64(len(records)))
 	if err := e.Exporter.Export(ctx, records); err != nil && e.fallback != nil {
 		e.fallback.WithError(err).Warn("Failed to export OpenTelemetry logs")
+	}
+	// Records cut off by the flush deadline must be reported as dropped.
+	if ctx.Err() == nil {
+		e.received.Add(uint64(len(records)))
 	}
 	return nil
 }
@@ -56,10 +65,64 @@ func (p countingProcessor) OnEmit(ctx context.Context, r *sdklog.Record) error {
 
 type otelHook struct {
 	*otellogrus.Hook
-	provider *sdklog.LoggerProvider
-	fallback logrus.FieldLogger
-	emitted  *atomic.Uint64
-	received *atomic.Uint64
+	provider     *sdklog.LoggerProvider
+	fallback     logrus.FieldLogger
+	emitted      *atomic.Uint64
+	received     *atomic.Uint64
+	flushTimeout time.Duration
+}
+
+// Fire normalizes typed-nil error values in entry.Data before forwarding to
+// otellogrus.Hook, which otherwise calls Error() on them and can panic.
+func (h *otelHook) Fire(entry *logrus.Entry) error {
+	var data logrus.Fields
+	for k, v := range entry.Data {
+		if !isTypedNilError(v) {
+			continue
+		}
+		if data == nil {
+			data = maps.Clone(entry.Data)
+		}
+		data[k] = nil
+	}
+	if data != nil {
+		cloned := *entry
+		cloned.Data = data
+		entry = &cloned
+	}
+	return h.Hook.Fire(entry)
+}
+
+func isTypedNilError(v any) bool {
+	if _, ok := v.(error); !ok {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func newOtelHook(
+	res *resource.Resource, exporter sdklog.Exporter, fallback logrus.FieldLogger, levels []logrus.Level,
+) *otelHook {
+	h := &otelHook{
+		fallback:     fallback,
+		emitted:      new(atomic.Uint64),
+		received:     new(atomic.Uint64),
+		flushTimeout: defaultOtelFlushTimeout,
+	}
+	batch := sdklog.NewBatchProcessor(fallbackExporter{Exporter: exporter, fallback: fallback, received: h.received})
+	h.provider = sdklog.NewLoggerProvider(
+		sdklog.WithResource(res),
+		sdklog.WithProcessor(countingProcessor{Processor: batch, emitted: h.emitted}),
+	)
+	h.Hook = otellogrus.NewHook("go.k6.io/k6",
+		otellogrus.WithLoggerProvider(h.provider), otellogrus.WithLevels(levels))
+	return h
 }
 
 type otelConfig struct {
@@ -69,7 +132,9 @@ type otelConfig struct {
 }
 
 // OtelFromConfigLine builds a batched OTLP/HTTP log output.
-// Bare "otel", or an empty URL, uses the exporter's standard environment variables and defaults.
+// Bare "otel" or an empty URL followed by options such as "otel=,level=info"
+// uses the exporter's standard environment variables and defaults.
+// Note, "otel=" is invalid.
 // env is k6's environment, used to check the OTLP protocol variables.
 func OtelFromConfigLine(fallback logrus.FieldLogger, line string, env map[string]string) (AsyncHook, error) {
 	cfg, err := parseOtelConfigLine(line)
@@ -98,15 +163,7 @@ func OtelFromConfigLine(fallback logrus.FieldLogger, line string, env map[string
 		return nil, err
 	}
 
-	h := &otelHook{fallback: fallback, emitted: new(atomic.Uint64), received: new(atomic.Uint64)}
-	batch := sdklog.NewBatchProcessor(fallbackExporter{Exporter: exporter, fallback: fallback, received: h.received})
-	h.provider = sdklog.NewLoggerProvider(
-		sdklog.WithResource(res),
-		sdklog.WithProcessor(countingProcessor{Processor: batch, emitted: h.emitted}),
-	)
-	h.Hook = otellogrus.NewHook("go.k6.io/k6",
-		otellogrus.WithLoggerProvider(h.provider), otellogrus.WithLevels(cfg.levels))
-	return h, nil
+	return newOtelHook(res, exporter, fallback, cfg.levels), nil
 }
 
 func parseOtelConfigLine(line string) (otelConfig, error) {
@@ -119,7 +176,7 @@ func parseOtelConfigLine(line string) (otelConfig, error) {
 	}
 	tokens, err := strvals.Parse(line)
 	if err != nil {
-		return cfg, errors.New("invalid otel log configuration")
+		return cfg, fmt.Errorf("invalid otel log configuration: %w", err)
 	}
 	for _, token := range tokens {
 		switch token.Key {
@@ -137,8 +194,8 @@ func parseOtelConfigLine(line string) (otelConfig, error) {
 	return cfg, nil
 }
 
-// parseOtelEndpoint validates the URL and appends the OTLP logs path to it, the same way the
-// exporter treats OTEL_EXPORTER_OTLP_ENDPOINT. An empty value keeps the environment's endpoint.
+// parseOtelEndpoint validates an inline endpoint URL and appends the OTLP logs path (/v1/logs)
+// unless it's already present. An empty value keeps the environment's endpoint.
 func parseOtelEndpoint(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -148,11 +205,18 @@ func parseOtelEndpoint(raw string) (string, error) {
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("expected an HTTP or HTTPS log endpoint without credentials, query or fragment")
 	}
-	u.Path = strings.TrimSuffix(u.Path, "/")
-	if !strings.HasSuffix(u.Path, otelLogsPath) {
-		u.Path += otelLogsPath
+	if strings.HasSuffix(u.EscapedPath(), "/") {
+		u.Path = strings.TrimSuffix(u.Path, "/")
+		if u.RawPath != "" {
+			u.RawPath = strings.TrimSuffix(u.RawPath, "/")
+		}
 	}
-	u.RawPath = ""
+	if !strings.HasSuffix(u.EscapedPath(), otelLogsPath) {
+		u.Path += otelLogsPath
+		if u.RawPath != "" {
+			u.RawPath += otelLogsPath
+		}
+	}
 	return u.String(), nil
 }
 
@@ -192,7 +256,7 @@ func checkOtelProtocolEnv(env map[string]string) error {
 func (h *otelHook) Listen(ctx context.Context) {
 	<-ctx.Done()
 	// Leave time for the command's five-second logger shutdown deadline.
-	flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+	flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.flushTimeout)
 	defer cancel()
 	err := h.provider.Shutdown(flush)
 	if h.fallback == nil {

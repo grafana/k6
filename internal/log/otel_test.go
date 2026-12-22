@@ -2,18 +2,26 @@ package log
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/resource"
 	collector "go.opentelemetry.io/proto/slim/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/slim/otlp/common/v1"
 	"google.golang.org/protobuf/proto"
+
+	"go.k6.io/k6/v2/internal/lib/testutils"
 )
 
 func findAttr(attrs []*commonpb.KeyValue, key string) (string, bool) {
@@ -25,8 +33,9 @@ func findAttr(attrs []*commonpb.KeyValue, key string) (string, bool) {
 	return "", false
 }
 
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
 func TestOtelLogOutput(t *testing.T) {
-	t.Parallel()
+	testutils.ClearOtelEnv(t)
 	requests := make(chan *collector.ExportLogsServiceRequest, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/otlp/v1/logs", r.URL.Path)
@@ -78,20 +87,24 @@ func TestOtelLogOutput(t *testing.T) {
 	assert.Equal(t, "console", record.Attributes[0].Value.GetStringValue())
 }
 
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
 func TestOtelEndpointPath(t *testing.T) {
-	t.Parallel()
+	testutils.ClearOtelEnv(t)
 	for suffix, want := range map[string]string{
-		"":              "/v1/logs",
-		"/":             "/v1/logs",
-		"/otlp":         "/otlp/v1/logs",
-		"/otlp/":        "/otlp/v1/logs",
-		"/otlp/v1/logs": "/otlp/v1/logs",
+		"":                "/v1/logs",
+		"/":               "/v1/logs",
+		"/otlp":           "/otlp/v1/logs",
+		"/otlp/":          "/otlp/v1/logs",
+		"/otlp/v1/logs":   "/otlp/v1/logs",
+		"/a%2Fb":          "/a%2Fb/v1/logs",
+		"/a%2Fb/":         "/a%2Fb/v1/logs",
+		"/a%2Fb/v1/logs":  "/a%2Fb/v1/logs",
+		"/a%2Fb/v1/logs/": "/a%2Fb/v1/logs",
 	} {
 		t.Run("suffix="+suffix, func(t *testing.T) {
-			t.Parallel()
 			paths := make(chan string, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				paths <- r.URL.Path
+				paths <- r.URL.EscapedPath()
 				w.Header().Set("Content-Type", "application/x-protobuf")
 			}))
 			defer server.Close()
@@ -114,7 +127,47 @@ func TestOtelEndpointPath(t *testing.T) {
 	}
 }
 
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
+func TestOtelTypedNilError(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+	requests := make(chan *collector.ExportLogsServiceRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+
+		req := new(collector.ExportLogsServiceRequest)
+		assert.NoError(t, proto.Unmarshal(body, req))
+
+		requests <- req
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer server.Close()
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	hook, err := OtelFromConfigLine(logger, "otel="+server.URL, nil)
+	require.NoError(t, err)
+	logger.AddHook(hook)
+
+	// (*url.Error)(nil).Error() dereferences its receiver and panics if not normalized.
+	var typedNil *url.Error
+	require.NotPanics(t, func() {
+		logger.WithError(typedNil).WithField("cause", typedNil).Info("typed nil errors")
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	hook.Listen(ctx)
+
+	require.Len(t, requests, 1)
+	records := (<-requests).GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()
+	require.Len(t, records, 1)
+	assert.Equal(t, "typed nil errors", records[0].GetBody().GetStringValue())
+}
+
 func TestOtelConfigFromEnv(t *testing.T) {
+	testutils.ClearOtelEnv(t)
 	for _, line := range []string{"otel", "otel=,header.X-Test=yes,level=info"} {
 		t.Run(line, func(t *testing.T) {
 			requests := make(chan *collector.ExportLogsServiceRequest, 1)
@@ -160,8 +213,9 @@ func TestOtelConfigFromEnv(t *testing.T) {
 	}
 }
 
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
 func TestOtelProtocolEnv(t *testing.T) {
-	t.Parallel()
+	testutils.ClearOtelEnv(t)
 	cases := []struct {
 		name, generic, logs, line string
 		wantErr                   bool
@@ -174,30 +228,33 @@ func TestOtelProtocolEnv(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			env := map[string]string{
 				"OTEL_EXPORTER_OTLP_PROTOCOL":      tc.generic,
 				"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": tc.logs,
 			}
-			_, err := OtelFromConfigLine(logrus.New(), tc.line, env)
+			hook, err := OtelFromConfigLine(logrus.New(), tc.line, env)
 			if tc.wantErr {
 				assert.ErrorContains(t, err, "is not supported by the otel log output")
-			} else {
-				assert.NoError(t, err)
+				return
 			}
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			hook.Listen(ctx)
 		})
 	}
 }
 
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
 func TestOtelExportError(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-	}))
-	t.Cleanup(server.Close)
+	testutils.ClearOtelEnv(t)
 
 	t.Run("logs to fallback", func(t *testing.T) {
-		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+
 		fallback, fallbackHook := test.NewNullLogger()
 		logger := logrus.New()
 		logger.SetOutput(io.Discard)
@@ -217,7 +274,16 @@ func TestOtelExportError(t *testing.T) {
 	})
 
 	t.Run("nil fallback", func(t *testing.T) {
-		t.Parallel()
+		received := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			select {
+			case received <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+
 		logger := logrus.New()
 		logger.SetOutput(io.Discard)
 
@@ -229,11 +295,114 @@ func TestOtelExportError(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		hook.Listen(ctx)
+
+		assert.Len(t, received, 1)
 	})
 }
 
-func TestOtelDroppedRecords(t *testing.T) {
+type stubLogExporter struct {
+	exportFn   func(context.Context, []sdklog.Record) error
+	shutdownFn func(context.Context) error
+}
+
+func (s stubLogExporter) Export(ctx context.Context, records []sdklog.Record) error {
+	if s.exportFn != nil {
+		return s.exportFn(ctx, records)
+	}
+	return nil
+}
+
+func (s stubLogExporter) Shutdown(ctx context.Context) error {
+	if s.shutdownFn != nil {
+		return s.shutdownFn(ctx)
+	}
+	return nil
+}
+
+func (s stubLogExporter) ForceFlush(context.Context) error {
+	return nil
+}
+
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
+func TestOtelShutdownError(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+
+	t.Run("exporter shutdown error", func(t *testing.T) {
+		fallback, fallbackHook := test.NewNullLogger()
+		logger := logrus.New()
+		logger.SetOutput(io.Discard)
+
+		hook := newOtelHook(resource.Empty(), stubLogExporter{
+			shutdownFn: func(context.Context) error {
+				return errors.New("shutdown failed")
+			},
+		}, fallback, logrus.AllLevels)
+		logger.AddHook(hook)
+		logger.Info("hello")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		hook.Listen(ctx)
+
+		require.NotEmpty(t, fallbackHook.Entries)
+		assert.Equal(t, logrus.WarnLevel, fallbackHook.LastEntry().Level)
+		assert.Equal(t, "Failed to flush OpenTelemetry logs", fallbackHook.LastEntry().Message)
+	})
+
+	t.Run("in-flight batch timed out at shutdown", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		fallback, fallbackHook := test.NewNullLogger()
+		logger := logrus.New()
+		logger.SetOutput(io.Discard)
+
+		hook := newOtelHook(resource.Empty(), stubLogExporter{
+			exportFn: func(_ context.Context, _ []sdklog.Record) error {
+				<-release
+				return nil
+			},
+		}, fallback, logrus.AllLevels)
+		hook.flushTimeout = 50 * time.Millisecond
+		logger.AddHook(hook)
+		logger.Info("in-flight message")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		hook.Listen(ctx)
+
+		require.Len(t, fallbackHook.Entries, 2)
+		assert.Equal(t, logrus.WarnLevel, fallbackHook.Entries[0].Level)
+		assert.Equal(t, "Failed to flush OpenTelemetry logs", fallbackHook.Entries[0].Message)
+		assert.Equal(t, logrus.WarnLevel, fallbackHook.Entries[1].Level)
+		assert.Contains(t, fallbackHook.Entries[1].Message, "k6 dropped 1 log messages")
+	})
+}
+
+func TestOtelExportCountsReceived(t *testing.T) {
 	t.Parallel()
+
+	received := new(atomic.Uint64)
+	exporter := fallbackExporter{
+		Exporter: stubLogExporter{exportFn: func(ctx context.Context, _ []sdklog.Record) error {
+			return ctx.Err()
+		}},
+		received: received,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+
+	require.NoError(t, exporter.Export(ctx, make([]sdklog.Record, 2)))
+	assert.Equal(t, uint64(2), received.Load())
+
+	cancel()
+	require.NoError(t, exporter.Export(ctx, make([]sdklog.Record, 3)))
+	assert.Equal(t, uint64(2), received.Load(), "records cut off by the deadline must not count as received")
+}
+
+//nolint:paralleltest // clears OTEL_* env vars via t.Setenv
+func TestOtelDroppedRecords(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		<-release
@@ -265,24 +434,28 @@ func TestOtelDroppedRecords(t *testing.T) {
 
 func TestOtelInvalidConfig(t *testing.T) {
 	t.Parallel()
-	for _, line := range []string{
-		"otel=",
-		"level=warn",
-		"otel=ftp://localhost",
-		"otel=https://",
-		"otel=http://user:pass@localhost",
-		"otel=http://localhost?a=1",
-		"otel=http://localhost#frag",
-		"otel=http://localhost,level=invalid",
-		"otel=http://localhost,unknown=value",
-		"otel=http://localhost,header.=bad",
-		"otel=http://localhost,header.Bad Header=bad",
-		"otel=http://localhost,header.Bad:Name=bad",
-		"otel=http://localhost,header.X-Bad=a\r\nb",
-		"otel=http://localhost,header.X-Bad=a\x00b",
-		"otel=,level=invalid",
-	} {
-		_, err := OtelFromConfigLine(logrus.New(), line, nil)
-		assert.Error(t, err, line)
+	cases := []struct {
+		line    string
+		wantErr string
+	}{
+		{"otel=", "invalid otel log configuration:"},
+		{"level=warn", "invalid otel log configuration"},
+		{"otel=ftp://localhost", "expected an HTTP or HTTPS log endpoint"},
+		{"otel=https://", "expected an HTTP or HTTPS log endpoint"},
+		{"otel=http://user:pass@localhost", "expected an HTTP or HTTPS log endpoint"},
+		{"otel=http://localhost?a=1", "expected an HTTP or HTTPS log endpoint"},
+		{"otel=http://localhost#frag", "expected an HTTP or HTTPS log endpoint"},
+		{"otel=http://localhost,level=invalid", "unknown log level invalid"},
+		{"otel=http://localhost,unknown=value", `unknown otel log config key "unknown"`},
+		{"otel=http://localhost,header.=bad", `unknown otel log config key "header."`},
+		{"otel=http://localhost,header.Bad Header=bad", `invalid otel log header name "Bad Header"`},
+		{"otel=http://localhost,header.Bad:Name=bad", `invalid otel log header name "Bad:Name"`},
+		{"otel=http://localhost,header.X-Bad=a\r\nb", `invalid value for otel log header "X-Bad"`},
+		{"otel=http://localhost,header.X-Bad=a\x00b", `invalid value for otel log header "X-Bad"`},
+		{"otel=,level=invalid", "unknown log level invalid"},
+	}
+	for _, tc := range cases {
+		_, err := OtelFromConfigLine(logrus.New(), tc.line, nil)
+		assert.ErrorContains(t, err, tc.wantErr, tc.line)
 	}
 }
