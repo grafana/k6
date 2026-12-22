@@ -1,7 +1,6 @@
 package client
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -38,13 +37,13 @@ func TestCallAPIErrorResponses(t *testing.T) {
 		},
 		{
 			name:       "empty JSON object",
-			statusCode: http.StatusServiceUnavailable,
+			statusCode: http.StatusNotFound,
 			body:       `{}`,
 			checkErr: func(t *testing.T, err error) {
 				t.Helper()
 				var apiErr v1.Error
 				assert.NotErrorAs(t, err, &apiErr)
-				assert.Contains(t, err.Error(), "503")
+				assert.Contains(t, err.Error(), "404")
 				assert.Contains(t, err.Error(), "{}")
 			},
 		},
@@ -96,7 +95,7 @@ func TestCallAPIErrorResponses(t *testing.T) {
 			c, err := New(strings.TrimPrefix(srv.URL, "http://"), WithHTTPClient(srv.Client()))
 			require.NoError(t, err)
 
-			err = c.CallAPI(context.Background(), http.MethodGet, &url.URL{Path: "/v1/status"}, nil, nil)
+			err = c.CallAPI(t.Context(), http.MethodGet, &url.URL{Path: "/v1/status"}, nil, nil)
 			require.Error(t, err)
 			tt.checkErr(t, err)
 		})
