@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	collector "go.opentelemetry.io/proto/slim/otlp/collector/logs/v1"
+	"google.golang.org/protobuf/proto"
 
 	"go.k6.io/k6/v2/cloudapi"
 	"go.k6.io/k6/v2/errext/exitcodes"
@@ -254,6 +256,49 @@ func TestRelativeLogPathWithSetupAndTeardown(t *testing.T) {
 	logContents, err := fsext.ReadFile(ts.FS, filepath.Join(ts.Cwd, "test.log"))
 	require.NoError(t, err)
 	assert.Equal(t, "init\ninit\ninit\nbar\nfoo\nfoo\ninit\nbaz\ninit\n", string(logContents)) //nolint:dupword
+}
+
+//nolint:paralleltest // ClearOtelEnv uses t.Setenv
+func TestOtelLogOutput(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+
+	var (
+		mu       sync.Mutex
+		messages []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/logs", r.URL.Path)
+
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+
+		req := new(collector.ExportLogsServiceRequest)
+		assert.NoError(t, proto.Unmarshal(body, req))
+
+		mu.Lock()
+		for _, rl := range req.GetResourceLogs() {
+			for _, sl := range rl.GetScopeLogs() {
+				for _, lr := range sl.GetLogRecords() {
+					messages = append(messages, lr.GetBody().GetStringValue())
+				}
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/x-protobuf")
+	}))
+	defer server.Close()
+
+	ts := NewGlobalTestState(t)
+	ts.CmdArgs = []string{"k6", "--log-output=otel=" + server.URL, "run", "-"}
+	ts.Stdin = bytes.NewBufferString(`export default function() { console.log('hello otel'); };`)
+	cmd.ExecuteWithGlobalState(ts.GlobalState)
+
+	assert.Empty(t, ts.Stderr.Bytes())
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, messages, "hello otel")
 }
 
 func TestWrongCliFlagIterations(t *testing.T) {
@@ -2198,6 +2243,25 @@ func TestRunStaticArchives(t *testing.T) {
 	}
 }
 
+//nolint:paralleltest // ClearOtelEnv uses t.Setenv
+func TestRemoteLogSetupErrorReportedOnce(t *testing.T) {
+	testutils.ClearOtelEnv(t)
+
+	for _, output := range []string{"otel", "loki"} {
+		t.Run(output, func(t *testing.T) {
+			ts := NewGlobalTestState(t)
+			ts.Logger.SetOutput(ts.Stderr)
+			ts.FallbackLogger = ts.Logger
+			ts.CmdArgs = []string{"k6", "run", "--log-output", output, "--secret-source=missing", "-"}
+			ts.ExpectedExitCode = -1
+
+			cmd.ExecuteWithGlobalState(ts.GlobalState)
+
+			assert.Equal(t, 1, strings.Count(ts.Stderr.String(), "no secret source for type"))
+		})
+	}
+}
+
 func TestBadLogOutput(t *testing.T) {
 	t.Parallel()
 
@@ -2205,6 +2269,7 @@ func TestBadLogOutput(t *testing.T) {
 		"NotExist":      "badout",
 		"FileBadConfig": "file=,levels=bad",
 		"LokiBadConfig": "loki=,levels=bad",
+		"OtelBadConfig": "otel=,level=bad",
 	}
 
 	for name, tc := range cases {
