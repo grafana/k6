@@ -10,15 +10,6 @@ import (
 	"go.k6.io/k6/v2/internal/cloudapi/httperr"
 )
 
-func TestContains(t *testing.T) {
-	t.Parallel()
-
-	s := []string{"a", "b", "c"}
-
-	assert.False(t, contains(s, "e"))
-	assert.True(t, contains(s, "b"))
-}
-
 func TestErrorResponse_Error(t *testing.T) {
 	t.Parallel()
 
