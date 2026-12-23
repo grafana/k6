@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/url"
 	"reflect"
+	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -98,6 +100,122 @@ func newTestScheduler(
 	})
 
 	return ctx, cancel, execScheduler, samples
+}
+
+type initRunner struct {
+	minirunner.MiniRunner
+	init func(context.Context, uint64) error
+}
+
+func (r *initRunner) NewVU(
+	ctx context.Context, localID, globalID uint64, out chan<- metrics.SampleContainer,
+) (lib.InitializedVU, error) {
+	if err := r.init(ctx, localID); err != nil {
+		return nil, err
+	}
+	return r.MiniRunner.NewVU(ctx, localID, globalID, out)
+}
+
+func startSchedulerInit(
+	ctx context.Context, t *testing.T, vus int64, runner *initRunner, logger logrus.FieldLogger,
+) (*execution.Scheduler, <-chan error) {
+	t.Helper()
+	opts, err := executor.DeriveScenariosFromShortcuts(lib.Options{
+		VUs: null.IntFrom(vus), Iterations: null.IntFrom(vus),
+	}, nil)
+	require.NoError(t, err)
+	state := getTestRunState(t, getTestPreInitState(t), opts, runner)
+	state.Logger = logger
+	scheduler, err := execution.NewScheduler(state, local.NewController())
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		stop, err := scheduler.Init(ctx, make(chan metrics.SampleContainer, 1))
+		done <- err
+		if err == nil {
+			stop()
+		}
+	}()
+	return scheduler, done
+}
+
+func TestSchedulerInitWaitsForVUsOnCancellation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		vuErr error
+	}{
+		{"success", nil},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				started, release := make(chan struct{}), make(chan struct{})
+				runner := &initRunner{init: func(ctx context.Context, _ uint64) error {
+					close(started)
+					<-ctx.Done()
+					<-release
+					return tc.vuErr
+				}}
+				logger, hook := logtest.NewNullLogger()
+				logger.SetLevel(logrus.DebugLevel)
+				scheduler, done := startSchedulerInit(ctx, t, 1, runner, logger)
+				<-started
+				cause := errors.New("stop during init")
+				cancel(cause)
+				synctest.Wait()
+				assert.Empty(t, done, "Init returned before NewVU finished")
+				close(release)
+
+				err := <-done
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.ErrorIs(t, err, cause)
+				assert.Equal(t, lib.ExecutionStatusInitVUs, scheduler.GetState().GetCurrentExecutionStatus())
+				if tc.vuErr == nil {
+					assert.Equal(t, int64(1), scheduler.GetState().GetInitializedVUsCount())
+					var messages []string
+					for _, entry := range hook.AllEntries() {
+						messages = append(messages, entry.Message)
+					}
+					assert.Contains(t, messages, "Initialized VU #1")
+				}
+			})
+		})
+	}
+}
+
+func TestSchedulerInitWaitsAfterVUError(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("first VU failed")
+		fail, release := make(chan struct{}), make(chan struct{})
+		runner := &initRunner{init: func(ctx context.Context, id uint64) error {
+			if id == 1 {
+				<-fail
+				return failure
+			}
+			<-ctx.Done()
+			<-release
+			return ctx.Err()
+		}}
+		// Leave work for the dispatcher even when every worker is busy.
+		workers := runtime.GOMAXPROCS(0)
+		logger, _ := logtest.NewNullLogger()
+		_, done := startSchedulerInit(t.Context(), t, int64(workers)+2, runner, logger)
+		synctest.Wait()
+		close(fail)
+		synctest.Wait()
+		if workers > 1 {
+			assert.Empty(t, done, "Init returned while another VU was still aborting")
+		}
+		close(release)
+		assert.ErrorIs(t, <-done, failure)
+	})
 }
 
 func TestSchedulerRun(t *testing.T) {
