@@ -406,8 +406,7 @@ func (acp *AESCTRParams) Encrypt(plaintext []byte, key CryptoKey) ([]byte, error
 	}
 
 	ciphertext := make([]byte, len(plaintext))
-	ctr := cipher.NewCTR(block, acp.Counter)
-	ctr.XORKeyStream(ciphertext, plaintext)
+	aesCTRXORKeyStream(block, acp.Counter, acp.Length, ciphertext, plaintext)
 
 	return ciphertext, nil
 }
@@ -439,10 +438,50 @@ func (acp *AESCTRParams) Decrypt(ciphertext []byte, key CryptoKey) ([]byte, erro
 	}
 
 	plaintext := make([]byte, len(ciphertext))
-	stream := cipher.NewCTR(block, acp.Counter)
-	stream.XORKeyStream(plaintext, ciphertext)
+	aesCTRXORKeyStream(block, acp.Counter, acp.Length, plaintext, ciphertext)
 
 	return plaintext, nil
+}
+
+// aesCTRXORKeyStream XORs src with the AES-CTR keystream into dst. Only the rightmost
+// counterLength bits of the counter block are incremented, modulo 2^counterLength, and the
+// other bits (the nonce) stay unchanged, as the AES-CTR [specification] requires.
+// crypto/cipher's CTR mode increments the whole 128-bit block instead.
+//
+// [specification]: https://www.w3.org/TR/WebCryptoAPI/#aes-ctr-operations
+func aesCTRXORKeyStream(block cipher.Block, counter []byte, counterLength int, dst, src []byte) {
+	counterBlock := bytes.Clone(counter)
+	keyStream := make([]byte, aes.BlockSize)
+
+	for start := 0; start < len(src); start += aes.BlockSize {
+		block.Encrypt(keyStream, counterBlock)
+
+		end := min(start+aes.BlockSize, len(src))
+		for i := start; i < end; i++ {
+			dst[i] = src[i] ^ keyStream[i-start]
+		}
+
+		incrementCounter(counterBlock, counterLength)
+	}
+}
+
+// incrementCounter adds one to the rightmost counterLength bits of the big-endian counter
+// block, wrapping around to zero, without changing the bits to their left.
+func incrementCounter(counterBlock []byte, counterLength int) {
+	for i := len(counterBlock) - 1; i >= 0 && counterLength > 0; i-- {
+		bits := min(counterLength, 8)
+		mask := byte(0xff)
+		if bits < 8 {
+			mask = byte(1<<bits) - 1
+		}
+		counterLength -= bits
+
+		low := (counterBlock[i] + 1) & mask
+		counterBlock[i] = (counterBlock[i] &^ mask) | low
+		if low != 0 {
+			return
+		}
+	}
 }
 
 // Ensure that AESCTRParams implements the EncryptDecrypter interface.
