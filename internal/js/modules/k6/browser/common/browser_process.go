@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/log"
@@ -160,6 +162,15 @@ func execute(
 ) (command, error) {
 	cmd := exec.CommandContext(ctx, path, args...) //nolint:gosec
 	killAfterParent(cmd)
+	if dataDir != nil && dataDir.Dir != "" {
+		cmdEnv, xdgDirs := prepareBrowserEnv(cmd.Environ(), dataDir.Dir)
+		for _, dir := range xdgDirs {
+			if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:forbidigo
+				return command{}, fmt.Errorf("creating browser XDG directory %q: %w", dir, err)
+			}
+		}
+		cmd.Env = cmdEnv
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -201,6 +212,66 @@ func execute(
 	}()
 
 	return command{cmd, done, stdout, stderr}, nil
+}
+
+const (
+	xdgConfigHomeEnv = "XDG_CONFIG_HOME"
+	xdgCacheHomeEnv  = "XDG_CACHE_HOME"
+)
+
+// prepareBrowserEnv returns a copy of baseEnv with XDG_CONFIG_HOME and
+// XDG_CACHE_HOME defaulted to subdirectories under dataDir whenever they are
+// unset or empty, along with the default directories that should be created.
+//
+// On Linux, Chromium's Crashpad handler and caches resolve these variables and
+// fall back to $HOME/.config and $HOME/.cache when unset. Under a read-only
+// root filesystem or an unwritable $HOME (such as Kubernetes with
+// readOnlyRootFilesystem: true or OpenShift arbitrary UIDs), Crashpad fails to
+// initialize and aborts Chromium with SIGTRAP even when --user-data-dir points
+// to a writable temporary directory.
+func prepareBrowserEnv(baseEnv []string, dataDir string) ([]string, []string) {
+	if dataDir == "" {
+		return slices.Clone(baseEnv), nil
+	}
+	if !filepath.IsAbs(dataDir) {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			dataDir = abs
+		}
+	}
+
+	cmdEnv := slices.Clone(baseEnv)
+	defaults := []struct {
+		key string
+		dir string
+	}{
+		{key: xdgConfigHomeEnv, dir: filepath.Join(dataDir, ".config")},
+		{key: xdgCacheHomeEnv, dir: filepath.Join(dataDir, ".cache")},
+	}
+
+	dirsToCreate := make([]string, 0, len(defaults))
+	for _, d := range defaults {
+		lastIdx := -1
+		lastVal := ""
+		for i, entry := range cmdEnv {
+			k, v, ok := strings.Cut(entry, "=")
+			if ok && k == d.key {
+				lastIdx = i
+				lastVal = v
+			}
+		}
+		if lastVal != "" {
+			continue
+		}
+		pair := d.key + "=" + d.dir
+		if lastIdx >= 0 {
+			cmdEnv[lastIdx] = pair
+		} else {
+			cmdEnv = append(cmdEnv, pair)
+		}
+		dirsToCreate = append(dirsToCreate, d.dir)
+	}
+
+	return cmdEnv, dirsToCreate
 }
 
 // parseDevToolsURL grabs the WebSocket address from Chrome's output and returns
