@@ -3,6 +3,8 @@ package data
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -315,6 +317,34 @@ func TestSharedArrayDeepFreezeSemantics(t *testing.T) {
 			// The shared data must be completely unchanged.
 			_, err = rt.RunString(integrity)
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestSharedArrayStringReads(t *testing.T) {
+	t.Parallel()
+
+	rt := sobek.New()
+	for _, raw := range []string{`""`, `"plain"`, `"café 🍵"`, `"a\nb"`, `"\u0041"`, `"\\"`, `"a\"b"`} {
+		arr := sharedArray{arr: []string{raw}}.wrap(rt).ToObject(rt)
+		want, err := rt.RunString("JSON.parse(" + strconv.Quote(raw) + ")")
+		require.NoError(t, err)
+		require.True(t, want.StrictEquals(arr.Get("0")), raw)
+	}
+}
+
+func BenchmarkSharedArrayStringRead(b *testing.B) {
+	for _, size := range []int{1024, 100 * 1024, 300 * 1024} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			rt := sobek.New()
+			payload := strings.Repeat("a", size)
+			arr := sharedArray{arr: []string{`"` + payload + `"`}}.wrap(rt).ToObject(rt)
+			b.ReportAllocs()
+			for b.Loop() {
+				if arr.Get("0").String() != payload {
+					b.Fatal("unexpected payload")
+				}
+			}
 		})
 	}
 }

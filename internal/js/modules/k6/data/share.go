@@ -1,6 +1,8 @@
 package data
 
 import (
+	"strings"
+
 	"github.com/grafana/sobek"
 	"go.k6.io/k6/v2/js/common"
 )
@@ -45,7 +47,14 @@ func (s wrappedSharedArray) Get(index int) sobek.Value {
 	if index < 0 || index >= len(s.arr) {
 		return sobek.Undefined()
 	}
-	val, err := s.parse(sobek.Undefined(), s.rt.ToValue(s.arr[index]))
+	raw := s.arr[index]
+	// For a JSON string without escapes, the contents already are the JS string.
+	// Share the immutable bytes instead of parsing and copying them on every read.
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && !strings.Contains(raw, `\`) {
+		return s.rt.ToValue(raw[1 : len(raw)-1])
+	}
+
+	val, err := s.parse(sobek.Undefined(), s.rt.ToValue(raw))
 	if err != nil {
 		common.Throw(s.rt, err)
 	}
