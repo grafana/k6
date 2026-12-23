@@ -6,9 +6,12 @@ import (
 	"testing"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.k6.io/k6/v2/internal/js/modules/k6/browser/log"
 	"go.k6.io/k6/v2/metrics"
 )
 
@@ -35,6 +38,84 @@ func TestPageLocator(t *testing.T) {
 	assert.Equal(t, wantMainFrameID, string(l.frame.id))
 
 	// other behavior will be tested via integration tests
+}
+
+// pageCloseSessionStub replies to commands with the errors in errs, keyed by the command method.
+// It never emits any events, including target.EventDetachedFromTarget.
+type pageCloseSessionStub struct {
+	session
+	errs map[string]error
+}
+
+func (s *pageCloseSessionStub) ID() target.SessionID { return "session" }
+
+func (s *pageCloseSessionStub) Execute(_ context.Context, method string, _, _ any) error {
+	return s.errs[method]
+}
+
+// The browser emits target.EventDetachedFromTarget independently of Page.Close, so the page
+// should be marked as closed without it.
+func TestPageCloseMarksPageAsClosed(t *testing.T) {
+	t.Parallel()
+
+	errFailed := errors.New("failed")
+
+	tests := map[string]struct {
+		errs       map[string]error
+		wantErr    error
+		wantClosed bool
+	}{
+		"closed": {
+			wantClosed: true,
+		},
+		// The session can be closed before the reply to the close command arrives.
+		"session_closed_while_closing": {
+			errs:       map[string]error{target.CommandCloseTarget: context.Canceled},
+			wantClosed: true,
+		},
+		"remove_binding_failed": {
+			errs:       map[string]error{runtime.CommandRemoveBinding: errFailed},
+			wantErr:    errFailed,
+			wantClosed: true,
+		},
+		"close_target_failed": {
+			errs:       map[string]error{target.CommandCloseTarget: errFailed},
+			wantErr:    errFailed,
+			wantClosed: false,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			logger := log.NewNullLogger()
+			ts := NewTimeoutSettings(nil)
+			fm := NewFrameManager(ctx, nil, nil, ts, logger)
+			fm.mainFrame = NewFrame(ctx, fm, nil, "frame", logger)
+			fm.mainFrame.setContext(mainWorld, &executionContextTestStub{
+				evalFn: func(context.Context, evalOptions, string, ...any) (any, error) {
+					return nil, nil //nolint:nilnil
+				},
+			})
+			p := &Page{
+				ctx:             ctx,
+				cancelCtx:       cancel,
+				teardownCtx:     t.Context(),
+				session:         &pageCloseSessionStub{errs: tt.errs},
+				frameManager:    fm,
+				timeoutSettings: ts,
+				closing:         make(chan struct{}),
+				logger:          logger,
+			}
+			require.False(t, p.IsClosed())
+
+			require.ErrorIs(t, p.Close(), tt.wantErr)
+			assert.Equal(t, tt.wantClosed, p.IsClosed())
+		})
+	}
 }
 
 func TestPageEventHandlersLifecycle(t *testing.T) {
