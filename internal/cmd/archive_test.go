@@ -242,6 +242,46 @@ func TestArchiveContainsCloudSettings(t *testing.T) {
 	require.Equal(t, 70., metadata.Options.Cloud.Distribution["two"].Percent)
 }
 
+func TestArchiveContainsCLIOptions(t *testing.T) {
+	t.Parallel()
+
+	fileName := "script.js"
+	testScript := []byte(`
+		export let options = { userAgent: 'from-script', vus: 1, duration: '1s' };
+		export default function () {}
+	`)
+	ts := tests.NewGlobalTestState(t)
+	require.NoError(t, fsext.WriteFile(ts.FS, filepath.Join(ts.Cwd, fileName), testScript, 0o644))
+
+	ts.CmdArgs = []string{
+		"k6", "archive", "--tag", "TEST=CO-TEST", "--user-agent", "from-cli", "--vus", "2", fileName,
+	}
+
+	newRootCommand(ts.GlobalState).execute()
+	require.NoError(t, testutils.Untar(t, ts.FS, "archive.tar", "tmp/"))
+
+	data, err := fsext.ReadFile(ts.FS, "tmp/metadata.json")
+	require.NoError(t, err)
+
+	metadata := struct {
+		Options struct {
+			Tags      map[string]string `json:"tags"`
+			UserAgent string            `json:"userAgent"`
+			VUs       int64             `json:"vus"`
+			Duration  string            `json:"duration"`
+			Scenarios map[string]any    `json:"scenarios"`
+		} `json:"options"`
+	}{}
+
+	require.NoError(t, json.Unmarshal(data, &metadata))
+	require.Equal(t, map[string]string{"TEST": "CO-TEST"}, metadata.Options.Tags)
+	require.Equal(t, "from-cli", metadata.Options.UserAgent)
+	require.Equal(t, int64(2), metadata.Options.VUs)
+	require.Equal(t, "1s", metadata.Options.Duration)
+	// derived scenarios would conflict with the vus/duration shortcuts
+	require.Empty(t, metadata.Options.Scenarios)
+}
+
 func TestArchiveNotContainsEnv(t *testing.T) {
 	t.Parallel()
 
