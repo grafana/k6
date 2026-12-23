@@ -6,11 +6,12 @@
 <body>
   <h1 data-check="heading">Pizza shop</h1>
   <p data-check="paragraph">Free delivery</p>
+  <p data-check="terms">Delivery is free for every order over twenty pounds, within five miles of one of our shops, between eleven in the morning and ten at night, every day of the week except on public holidays, when a small extra charge applies to all orders.</p>
   <img data-check="logo" alt="Logo" width="10" height="10" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
   <img alt="" width="10" height="10" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
 
   <form>
-    <label>Email <input type="email" data-check="email"></label>
+    <label>Email <input type="email" placeholder="name@example.com" data-check="email"></label>
     <input placeholder="Search" data-check="search">
     <label><input type="checkbox" data-check="remember"> Remember me</label>
     <input type="checkbox" aria-label="Subscribe" checked data-check="subscribe">
@@ -19,13 +20,19 @@
     <textarea aria-label="Notes" data-check="notes"></textarea>
     <label for="dark-mode" style="cursor: pointer">Dark mode</label>
     <input type="checkbox" id="dark-mode" data-check="dark-mode">
+    <label for="nowhere" data-check="unlinked-label">Coupon (hint: PIZZA)</label>
+    <input id="coupon" data-check="coupon">
+    <input type="checkbox" id="newsletter" style="opacity: 0; width: 0">
+    <label for="newsletter" data-check="newsletter">Send me the newsletter</label>
     <input type="hidden" name="token" value="secret">
     <button type="submit" data-check="sign-in">Sign in</button>
   </form>
 
   <a href="#help" data-check="help">Help</a>
-  <div data-testid="cart-total" data-check="cart-total">Total</div>
+  <div data-testid="cart-total" data-check="cart-total">Total <span data-check="amount">£12.50</span></div>
   <div role="status" data-check="status">Ready</div>
+  <div data-check="toast">Saved <b>3 items</b> to your basket</div>
+  <div><span data-check="age">2h ago</span><span>·</span><span data-check="source">Pizza News</span></div>
 
   <ul>
     <li data-check="margherita">Margherita <button data-check="add-margherita">Add</button></li>
@@ -49,8 +56,8 @@
   <button hidden>Hidden attribute</button>
   <button style="display: none">Display none</button>
   <button style="visibility: hidden">Visibility hidden</button>
-  <button style="pointer-events: none">No pointer events</button>
-  <div tabindex="0">Focusable only</div>
+  <button style="pointer-events: none" data-check="no-pointer">No pointer events</button>
+  <div tabindex="0" data-check="focusable">Focusable only</div>
 
   <script>document.getElementById('select-all').indeterminate = true;</script>
 </body>
