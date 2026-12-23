@@ -19,9 +19,22 @@ import (
 // to be used when an error will occur in all iterations,
 // so it's permanent.
 func Abortf(ctx context.Context, format string, a ...any) {
+	abortf(ctx, errext.AbortedByScriptAbort, format, a...)
+}
+
+// AbortDependencyf shuts the whole test run down like Abortf, but attributes
+// the abort to a dependency that could not be reached rather than to the
+// script: see errext.AbortedByDependency. Use it when the browser module
+// itself halts the run because something outside it, and outside the script,
+// was unavailable.
+func AbortDependencyf(ctx context.Context, format string, a ...any) {
+	abortf(ctx, errext.AbortedByDependency, format, a...)
+}
+
+func abortf(ctx context.Context, abortedBy errext.AbortReason, format string, a ...any) {
 	failFunc := func(rt *sobek.Runtime, a ...any) {
 		reason := fmt.Errorf(format, a...).Error()
-		rt.Interrupt(&errext.InterruptError{Reason: reason})
+		rt.Interrupt(&errext.InterruptError{Reason: reason, AbortedBy: abortedBy})
 	}
 	sharedPanic(ctx, failFunc, a...)
 }

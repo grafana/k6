@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -142,6 +144,54 @@ type Connection struct {
 	onTargetAttachedToTarget func(*target.EventAttachedToTarget) bool
 }
 
+// markDialFailure marks connErr as the browser not answering when that is what
+// happened. It reads the failure itself rather than the endpoint it was given,
+// because what the dialer does with an endpoint is not decidable from the URL:
+// it rejects user info without dialing, and it dials a hostless ws:// URL as
+// localhost:80.
+//
+// response is the handshake's reply, which the dialer returns alongside the
+// error whenever it got one.
+func markDialFailure(connErr error, response *http.Response) error {
+	// Whatever it answered with, a browser that answered is reachable: a 401 or
+	// a 404 on the handshake is one that is there and turned us away.
+	if response != nil {
+		return connErr
+	}
+
+	var (
+		opErr   *net.OpError
+		addrErr *net.AddrError
+	)
+
+	switch {
+	case errors.Is(connErr, context.Canceled):
+		// k6 stopped the dial itself, as it does when a run is shutting down,
+		// so the browser was never given the chance to answer and nothing is
+		// known about it. This has to be tested before the network error below,
+		// because a cancelled dial is reported as one.
+		return connErr
+	case errors.As(connErr, &addrErr):
+		// The address cannot name a destination, as an out-of-range port
+		// cannot, so nothing was contacted and nothing is known about the
+		// browser.
+		return connErr
+	case errors.As(connErr, &opErr),
+		errors.Is(connErr, context.DeadlineExceeded),
+		// The connection was taken and then went away before the handshake
+		// finished, so the browser took it and never answered. This is what a
+		// browser whose process is alive but wedged looks like from here.
+		errors.Is(connErr, io.EOF),
+		errors.Is(connErr, io.ErrUnexpectedEOF):
+		// The dial reached out and got nothing back.
+		return AsUnreachable(connErr)
+	default:
+		// Anything else failed before the dial, such as a URL the dialer will
+		// not take.
+		return connErr
+	}
+}
+
 // NewConnection creates a new browser.
 func NewConnection(
 	ctx context.Context,
@@ -169,7 +219,8 @@ func NewConnection(
 	}
 	if connErr != nil {
 		cancelCtx(fmt.Errorf("failed to dial websocket at %s: %w", wsURL, connErr))
-		return nil, connErr
+
+		return nil, markDialFailure(connErr, response)
 	}
 
 	c := Connection{
@@ -284,9 +335,15 @@ func (c *Connection) createSession(info *target.Info) (*Session, error) {
 }
 
 func (c *Connection) handleIOError(err error) {
-	if closing := c.isClosing(); websocket.IsCloseError(
-		err, websocket.CloseNormalClosure, websocket.CloseGoingAway,
-	) || closing {
+	// Unwrap before reading the close code: websocket.IsCloseError asserts on
+	// the error's own type, so it does not see a CloseError that something on
+	// the way here wrapped.
+	var cerr *websocket.CloseError
+	isCloseErr := errors.As(err, &cerr)
+	normalClose := isCloseErr &&
+		(cerr.Code == websocket.CloseNormalClosure || cerr.Code == websocket.CloseGoingAway)
+
+	if closing := c.isClosing(); normalClose || closing {
 		c.logger.Debugf("cdp", "received IO error: %v, connection is closing: %v", err, closing)
 		return
 	}
@@ -298,11 +355,8 @@ func (c *Connection) handleIOError(err error) {
 	case <-c.done:
 		return
 	}
-	var (
-		cerr *websocket.CloseError
-		code = websocket.CloseGoingAway
-	)
-	if errors.As(err, &cerr) {
+	code := websocket.CloseGoingAway
+	if isCloseErr {
 		code = cerr.Code
 	}
 	select {
@@ -362,19 +416,42 @@ func (c *Connection) deliverToSession(session *Session, msg *cdproto.Message) (s
 	return false
 }
 
+// markIfTransport marks err as the browser not answering when it is the
+// connection that failed. A read that never finished, such as the browser
+// vanishing mid-frame, is the connection; a reply that arrived and cannot be
+// used came from a browser that did answer, so it is left alone. That covers
+// both a reply that will not parse, whether its syntax or its shape is wrong,
+// and a frame that breaks the WebSocket protocol, which the library reports as
+// a plain error rather than a closure.
+func markIfTransport(err error) error {
+	var (
+		closeErr *websocket.CloseError
+		netErr   net.Error
+	)
+	if errors.As(err, &closeErr) || errors.As(err, &netErr) {
+		return AsUnreachable(err)
+	}
+
+	return err
+}
+
 //nolint:funlen,gocognit
 func (c *Connection) recvLoop() {
 	c.logger.Debugf("Connection:recvLoop", "wsURL:%q", c.wsURL)
 	for {
 		_, reader, err := c.conn.NextReader()
 		if err != nil {
-			c.handleIOError(err)
+			// The socket failing is the browser not answering; a frame it
+			// rejects as malformed is a browser that answered badly.
+			c.handleIOError(markIfTransport(err))
 			return
 		}
 
 		var msg cdproto.Message
 		err = jsonv2.UnmarshalRead(reader, &msg, defaultJSONV2Options)
 		if err != nil {
+			err = markIfTransport(err)
+
 			select {
 			case c.errorCh <- err:
 				c.logger.Debugf("Connection:recvLoop:<-err", "wsURL:%q err:%v", c.wsURL, err)
@@ -463,8 +540,15 @@ func (c *Connection) recvLoop() {
 			c.emit("", &msg)
 
 		default:
+			// msg.Error is nil whenever the browser sent something this loop
+			// could not decode: the message it failed to unmarshal is left
+			// zero-valued, so it has no id, no method and no error either.
+			detail := "none"
+			if msg.Error != nil {
+				detail = msg.Error.Message
+			}
 			c.logger.Errorf("cdp", "ignoring malformed incoming message (missing id or method): %#v (message: %s)",
-				msg, msg.Error.Message)
+				msg, detail)
 		}
 	}
 }
@@ -515,11 +599,12 @@ func (c *Connection) send(
 	case c.sendCh <- msg:
 	case err := <-c.errorCh:
 		c.logger.Debugf("Connection:send:<-c.errorCh", "wsURL:%q sid:%v, err:%v", c.wsURL, msg.SessionID, err)
+		// Forwarded as it came: the producer marked it if it was transport.
 		return fmt.Errorf("sending a message to browser: %w", err)
 	case code := <-c.closeCh:
 		c.logger.Debugf("Connection:send:<-c.closeCh", "wsURL:%q sid:%v, websocket code:%v", c.wsURL, msg.SessionID, code)
 		_ = c.close(code)
-		return fmt.Errorf("closing communication with browser: %w", &websocket.CloseError{Code: code})
+		return fmt.Errorf("closing communication with browser: %w", AsUnreachable(&websocket.CloseError{Code: code}))
 	case <-ctx.Done():
 		c.logger.Debugf("Connection:send:<-ctx.Done", "wsURL:%q sid:%v err:%v", c.wsURL, msg.SessionID, ContextErr(ctx))
 		return nil
@@ -544,7 +629,9 @@ func (c *Connection) send(
 		switch {
 		case msg == nil:
 			c.logger.Debugf("Connection:send", "wsURL:%q, err:ErrChannelClosed", c.wsURL)
-			return ErrChannelClosed
+			return AsUnreachable(ErrChannelClosed)
+		// Deliberately not marked as unreachable: the browser answered, it just
+		// answered with an error, and a decoding failure is ours either way.
 		case msg.Error != nil:
 			c.logger.Debugf("Connection:send", "sid:%v tid:%v wsURL:%q, msg err:%v", sid, tid, c.wsURL, msg.Error)
 			return msg.Error
@@ -559,7 +646,7 @@ func (c *Connection) send(
 		c.logger.Debugf("Connection:send:<-c.closeCh #2", "sid:%v tid:%v wsURL:%q, websocket code:%v",
 			msg.SessionID, tid, c.wsURL, code)
 		_ = c.close(code)
-		return &websocket.CloseError{Code: code}
+		return AsUnreachable(&websocket.CloseError{Code: code})
 	case <-c.done:
 		c.logger.Debugf("Connection:send:<-c.done #2", "sid:%v tid:%v wsURL:%q", msg.SessionID, tid, c.wsURL)
 	case <-ctx.Done():
@@ -581,16 +668,17 @@ func (c *Connection) sendLoop() {
 		case msg := <-c.sendCh:
 			writer, err := c.conn.NextWriter(websocket.TextMessage)
 			if err != nil {
-				c.handleIOError(err)
+				c.handleIOError(AsUnreachable(err))
 				return
 			}
+			// Encoding our own message is not the browser failing to answer.
 			err = jsonv2.MarshalWrite(writer, msg, defaultJSONV2Options)
 			if err != nil {
 				c.handleIOError(err)
 				return
 			}
 			if err := writer.Close(); err != nil {
-				c.handleIOError(err)
+				c.handleIOError(AsUnreachable(err))
 				return
 			}
 		case code := <-c.closeCh:
