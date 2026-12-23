@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext/k6test"
@@ -62,6 +63,68 @@ func TestFrameNilDocument(t *testing.T) {
 	// frame sets documentHandle in the document method
 	got = frame.documentHandle
 	require.Equal(t, want, got)
+}
+
+func TestFrameWaitForExecutionContextReady(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		frame := NewFrame(ctx, &FrameManager{}, nil, "42", log.NewNullLogger())
+		frame.setContext(mainWorld, &executionContextTestStub{})
+
+		start := time.Now()
+		frame.waitForExecutionContext(mainWorld)
+		require.Zero(t, time.Since(start))
+	})
+}
+
+func TestFrameWaitForExecutionContextReplacement(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		frame := NewFrame(ctx, &FrameManager{}, nil, "42", log.NewNullLogger())
+		frame.setContext(mainWorld, &executionContextTestStub{})
+		frame.nullContext(0)
+
+		done := make(chan struct{})
+		go func() {
+			frame.waitForExecutionContext(mainWorld)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("returned before an execution context was available")
+		default:
+		}
+
+		frame.setContext(mainWorld, &executionContextTestStub{})
+		<-done
+	})
+}
+
+func TestFrameWaitForExecutionContextFrameCanceled(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		frame := NewFrame(ctx, &FrameManager{}, nil, "42", log.NewNullLogger())
+
+		done := make(chan struct{})
+		go func() {
+			frame.waitForExecutionContext(mainWorld)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("returned before an execution context was available")
+		default:
+		}
+
+		cancel()
+		<-done
+	})
 }
 
 // See: Issue #177 for details.
