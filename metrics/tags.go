@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"iter"
 	"maps"
 	"sort"
 	"strings"
@@ -67,7 +68,47 @@ func (ts *TagSet) IsEmpty() bool {
 	return (*atlas.Node)(ts).IsRoot()
 }
 
+// Len returns the number of tags in the set.
+func (ts *TagSet) Len() int {
+	if ts == nil {
+		return 0
+	}
+	return (*atlas.Node)(ts).Len()
+}
+
+// Iterate calls fn for each key=value tag pair in the set.
+// Unlike Map, it does not allocate a new map.
+func (ts *TagSet) Iterate(fn func(key, value string)) {
+	if ts == nil {
+		return
+	}
+	for n := (*atlas.Node)(ts); !n.IsRoot(); {
+		prev, key, value := n.Data()
+		fn(key, value)
+		n = prev
+	}
+}
+
+// All returns an iterator over all key=value tag pairs in the set without
+// allocating a map.
+func (ts *TagSet) All() iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		if ts == nil {
+			return
+		}
+		for n := (*atlas.Node)(ts); !n.IsRoot(); {
+			prev, key, value := n.Data()
+			if !yield(key, value) {
+				return
+			}
+			n = prev
+		}
+	}
+}
+
 // Map returns a {key: value} string map with all of the tags in the set.
+// It allocates a new map on every call; prefer Iterate or All when only
+// reading tags.
 func (ts *TagSet) Map() map[string]string {
 	return (*atlas.Node)(ts).Path()
 }
