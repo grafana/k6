@@ -876,6 +876,44 @@ func TestBundleInstantiate(t *testing.T) {
 		require.Equal(t, int64(10), vus)
 		b.Options.VUs = optOrig
 	})
+
+	readOnlyOptions := map[string]struct {
+		options     string
+		expectedVUs int64
+	}{
+		"Frozen":           {options: `Object.freeze({ vus: 5 })`, expectedVUs: 5},
+		"Sealed":           {options: `Object.seal({ vus: 5 })`, expectedVUs: 10},
+		"ReadOnlyProperty": {options: `Object.defineProperty({}, "vus", { value: 5, enumerable: true })`, expectedVUs: 5},
+	}
+	for name, tc := range readOnlyOptions {
+		t.Run("ReadOnlyOptions/"+name, func(t *testing.T) {
+			t.Parallel()
+			logger, hook := testutils.NewLoggerWithHook(t, logrus.WarnLevel)
+			b, err := getSimpleBundle(t, "/script.js", `
+				export const options = `+tc.options+`;
+				export default function() { return true; }
+			`, logger)
+			require.NoError(t, err)
+			require.Equal(t, null.IntFrom(5), b.Options.VUs)
+			b.Options.VUs = null.IntFrom(10)
+			b.Options.TeardownTimeout = types.NullDurationFrom(time.Second)
+
+			for vuID := range uint64(3) {
+				bi, err := b.Instantiate(context.Background(), vuID)
+				require.NoError(t, err)
+				v, err := bi.getCallableExport(consts.DefaultFn)(sobek.Undefined())
+				require.NoError(t, err)
+				require.Equal(t, true, v.Export())
+
+				vus := bi.getExported("options").ToObject(bi.Runtime).Get("vus").Export()
+				require.Equal(t, tc.expectedVUs, vus)
+			}
+
+			entries := hook.Drain()
+			require.Len(t, entries, 1, "the warning should be logged once, not for every VU")
+			require.Contains(t, entries[0].Message, "options object is read-only")
+		})
+	}
 }
 
 func TestBundleEnv(t *testing.T) {
