@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/grafana/sobek"
 	sobekencoding "github.com/grafana/sobek-webapi-encoding"
@@ -46,6 +47,8 @@ type Bundle struct {
 
 	callableExports map[string]struct{}
 	ModuleResolver  *modules.ModuleResolver
+
+	readOnlyOptionsWarning sync.Once
 }
 
 // A BundleInstance is a self-contained instance of a Bundle.
@@ -275,12 +278,22 @@ func (b *Bundle) Instantiate(ctx context.Context, vuID uint64) (*BundleInstance,
 		return nil, err
 	}
 	if err = bi.manipulateOptions(b.Options); err != nil {
-		return nil, err
+		// The script can still run with the consolidated options, it just can't read them back
+		// from its own export. Every VU gets here, so only the first one logs it.
+		b.readOnlyOptionsWarning.Do(func() {
+			b.preInitState.Logger.WithError(err).Warn(
+				"The exported options object is read-only, so it was not updated with the final option values. " +
+					"Use the k6/execution module to read them from the script.",
+			)
+		})
 	}
 
 	return bi, nil
 }
 
+// manipulateOptions copies the consolidated options to the options object exported by the script.
+// It sets as many of them as it can, and returns the first error if some can't be set,
+// which happens when the object is frozen, sealed or has read-only properties.
 func (bi *BundleInstance) manipulateOptions(options lib.Options) error {
 	// Grab any exported functions that could be executed. These were
 	// already pre-validated in cmd.validateScenarioConfig(), just get them here.
@@ -293,7 +306,7 @@ func (bi *BundleInstance) manipulateOptions(options lib.Options) error {
 	jsOptionsObj = jsOptions.ToObject(bi.Runtime)
 	var instErr error
 	options.ForEachSpecified("json", func(key string, val any) {
-		if err := jsOptionsObj.Set(key, val); err != nil {
+		if err := jsOptionsObj.Set(key, val); err != nil && instErr == nil {
 			instErr = err
 		}
 	})
