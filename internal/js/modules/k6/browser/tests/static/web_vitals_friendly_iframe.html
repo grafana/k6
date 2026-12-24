@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+  <head>
+    <title>friendly iframe web vitals</title>
+  </head>
+  <body>
+    <script type="text/javascript">
+      // Delay the main document's first contentful paint so its FCP/LCP are
+      // clearly larger than the src-less iframe's ~0-50ms own-origin paints.
+      setTimeout(() => {
+        document.body.insertAdjacentHTML(
+          "afterbegin",
+          '<h1 style="font-size:48px">Main page content</h1>'
+        );
+      }, 300);
+
+      // Simulate a src-less ("friendly") iframe created via document.open()/write().
+      // Its location.href equals window.location.href of the parent document.
+      setTimeout(() => {
+        const iframe = document.createElement("iframe");
+        iframe.width = "300";
+        iframe.height = "250";
+        document.body.appendChild(iframe);
+        const doc = iframe.contentWindow.document;
+        doc.open();
+        doc.write('<!doctype html><body><h2 style="font-size:40px">Friendly iframe</h2></body>');
+        doc.close();
+      }, 600);
+    </script>
+  </body>
+</html>
