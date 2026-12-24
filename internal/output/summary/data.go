@@ -2,6 +2,7 @@ package summary
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -373,13 +374,10 @@ func isSkippedMetric(summaryMode summary.Mode, metricName string) bool {
 	}
 }
 
+// oneOfMetrics reports whether metricName is one of values or a sub-metric of one of them.
 func oneOfMetrics(metricName string, values ...string) bool {
-	for _, v := range values {
-		if strings.HasPrefix(metricName, v) {
-			return true
-		}
-	}
-	return false
+	parentName, _, _ := strings.Cut(metricName, "{")
+	return slices.Contains(values, parentName)
 }
 
 func calculateRate(count float64, duration time.Duration) float64 {
