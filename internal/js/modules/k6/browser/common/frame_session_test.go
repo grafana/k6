@@ -3,6 +3,8 @@ package common
 import (
 	"testing"
 
+	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -84,5 +86,73 @@ func TestParseAndEmitWebVitalMetricUsesNavigationContext(t *testing.T) {
 		t.Parallel()
 		group := reportWebVitalGroup(t, false, "::nav", "::after")
 		assert.Equal(t, "::after", group)
+	})
+}
+
+func TestOnEventBindingCalledIgnoresNonMainFrames(t *testing.T) {
+	t.Parallel()
+
+	newTestSession := func(targetID, pageTargetID target.ID) (*FrameSession, *Frame, *Frame) {
+		registry := k6metrics.NewRegistry()
+		k6m := k6ext.RegisterCustomMetrics(registry)
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		logger := log.NewNullLogger()
+
+		page := &Page{targetID: pageTargetID}
+		fm := NewFrameManager(vu.Context(), nil, page, NewTimeoutSettings(nil), logger)
+		mainFrame := NewFrame(vu.Context(), fm, nil, "main-frame", logger)
+		fm.mainFrame = mainFrame
+		childFrame := NewFrame(vu.Context(), fm, mainFrame, "child-frame", logger)
+
+		fs := &FrameSession{
+			ctx:               vu.Context(),
+			vu:                vu,
+			page:              page,
+			session:           &Session{},
+			targetID:          targetID,
+			manager:           fm,
+			k6Metrics:         k6m,
+			bufferedWebVitals: make(map[webVitalKey]webVitalSample),
+			contextIDToContext: map[runtime.ExecutionContextID]*ExecutionContext{
+				1: {frame: mainFrame, id: 1},
+				2: {frame: childFrame, id: 2},
+			},
+			logger: logger,
+		}
+		return fs, mainFrame, childFrame
+	}
+
+	t.Run("same-target child frame execution context does not overwrite main frame", func(t *testing.T) {
+		t.Parallel()
+
+		fs, _, _ := newTestSession("main-target", "main-target")
+		fs.onEventBindingCalled(&runtime.EventBindingCalled{
+			Name:               webVitalBinding,
+			ExecutionContextID: 1,
+			Payload:            `{"Name":"LCP","Value":1234.0,"Rating":"good","URL":"https://example.test/"}`,
+		})
+		fs.onEventBindingCalled(&runtime.EventBindingCalled{
+			Name:               webVitalBinding,
+			ExecutionContextID: 2,
+			Payload:            `{"Name":"LCP","Value":28.0,"Rating":"good","URL":"https://example.test/"}`,
+		})
+
+		key := webVitalKey{url: "https://example.test/", name: "LCP"}
+		require.Len(t, fs.bufferedWebVitals, 1)
+		assert.Equal(t, 1234.0, fs.bufferedWebVitals[key].sample.Value)
+	})
+
+	t.Run("child target frame session is ignored", func(t *testing.T) {
+		t.Parallel()
+
+		fs, _, _ := newTestSession("oopif-target", "main-target")
+		fs.onEventBindingCalled(&runtime.EventBindingCalled{
+			Name:               webVitalBinding,
+			ExecutionContextID: 1,
+			Payload:            `{"Name":"FCP","Value":28.0,"Rating":"good","URL":"https://example.test/"}`,
+		})
+
+		assert.Empty(t, fs.bufferedWebVitals)
 	})
 }

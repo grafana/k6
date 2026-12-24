@@ -19,6 +19,14 @@ function print(metric) {
 }
 
 function load() {
+  // Only report Web Vitals for the top-level document; embedded iframes (including
+  // src-less "friendly" iframes written via document.open/write whose location.href
+  // matches the parent page) have their own timeOrigin and would overwrite the
+  // parent page's FCP/LCP samples.
+  if (window !== window.top) {
+    return;
+  }
+
   webVitals.onCLS(print, {reportAllChanges: true});
   webVitals.onLCP(print, {reportAllChanges: true});
 
