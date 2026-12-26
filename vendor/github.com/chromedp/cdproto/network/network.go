@@ -56,6 +56,7 @@ var Disable = cdp.Command[cdp.Empty, cdp.Empty]{Method: CommandDisable}
 type EmulateNetworkConditionsByRuleParams struct {
 	EmulateOfflineServiceWorker *bool         `json:"emulateOfflineServiceWorker,omitempty,omitzero"` // True to emulate offline service worker.
 	MatchedNetworkConditions    []*Conditions `json:"matchedNetworkConditions"`                       // Configure conditions for matching requests. If multiple entries match a request, the first entry wins.  Global conditions can be configured by leaving the urlPattern for the conditions empty. These global conditions are also applied for throttling of p2p connections.
+	BlockP2p                    *bool         `json:"blockP2P,omitempty,omitzero"`                    // True to block P2P/WebRTC traffic (e.g. ICE/STUN/TURN).
 }
 
 // EmulateNetworkConditionsByRuleResult is the result of the command
