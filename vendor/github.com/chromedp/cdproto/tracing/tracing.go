@@ -8,12 +8,38 @@ package tracing
 
 import (
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/io"
 )
+
+// CloneResult is the result of the command Tracing.clone.
+type CloneResult struct {
+	Stream io.StreamHandle `json:"stream,omitempty,omitzero"` // A handle of the stream that holds the snapshot as an uncompressed Perfetto protobuf trace, regardless of the session's streamFormat and streamCompression.
+}
+
+// Clone returns a snapshot of the trace data recorded so far by the active
+// tracing session, without stopping it. Data sources are flushed before the
+// snapshot is taken.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Tracing#method-clone
+var Clone = cdp.Command[cdp.Empty, CloneResult]{Method: CommandClone}
 
 // End stop trace events collection.
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Tracing#method-end
 var End = cdp.Command[cdp.Empty, cdp.Empty]{Method: CommandEnd}
+
+// FlushResult is the result of the command Tracing.flush.
+type FlushResult struct {
+	Success bool `json:"success"` // Whether all data sources acknowledged the flush before it timed out.
+}
+
+// Flush flushes the data sources of the active tracing session into its
+// trace buffer, e.g. to make data sources that only emit data when flushed
+// (such as heap profilers) take a snapshot. The flushed data is part of the
+// trace returned by end or clone.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Tracing#method-flush
+var Flush = cdp.Command[cdp.Empty, FlushResult]{Method: CommandFlush}
 
 // GetCategoriesResult is the result of the command Tracing.getCategories.
 type GetCategoriesResult struct {
@@ -105,7 +131,9 @@ var TracingComplete = cdp.Event[EventTracingComplete]{Method: "Tracing.tracingCo
 
 // Command names.
 const (
+	CommandClone                   = "Tracing.clone"
 	CommandEnd                     = "Tracing.end"
+	CommandFlush                   = "Tracing.flush"
 	CommandGetCategories           = "Tracing.getCategories"
 	CommandGetTrackEventDescriptor = "Tracing.getTrackEventDescriptor"
 	CommandRecordClockSyncMarker   = "Tracing.recordClockSyncMarker"

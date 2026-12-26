@@ -76,7 +76,7 @@ type GetStorageItemsParams struct {
 // GetStorageItemsResult is the result of the command
 // Extensions.getStorageItems.
 type GetStorageItemsResult struct {
-	Data jsonv2.Value `json:"data,omitempty,omitzero"`
+	Data jsonv2.Value `json:"data,omitzero"`
 }
 
 // GetStorageItems gets data from extension storage in the given storageArea.

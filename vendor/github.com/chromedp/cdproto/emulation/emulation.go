@@ -10,7 +10,6 @@ package emulation
 
 import (
 	"github.com/chromedp/cdproto/cdp"
-	"github.com/chromedp/cdproto/dom"
 	"github.com/chromedp/cdproto/page"
 )
 
@@ -91,23 +90,6 @@ type SetSafeAreaInsetsOverrideParams struct {
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Emulation#method-setSafeAreaInsetsOverride
 var SetSafeAreaInsetsOverride = cdp.Command[SetSafeAreaInsetsOverrideParams, cdp.Empty]{Method: CommandSetSafeAreaInsetsOverride}
-
-// SetVirtualKeyboardGeometryOverrideParams are the parameters of the command
-// Emulation.setVirtualKeyboardGeometryOverride.
-type SetVirtualKeyboardGeometryOverrideParams struct {
-	KeyboardRect *dom.Rect `json:"keyboardRect,omitempty,omitzero"`
-}
-
-// SetVirtualKeyboardGeometryOverride overrides virtual keyboard geometry in
-// CSS pixels, relative to the top-level viewport. The provided rect is used for
-// navigator.virtualKeyboard.boundingRect, geometrychange events, and
-// env(keyboard-inset-*) values on the inspected frame. The override applies
-// independently of navigator.virtualKeyboard.overlaysContent so clients can
-// preview overlay geometry without mutating page state. Values are rounded to
-// the nearest CSS pixel. Omitting the rect clears the override.
-//
-// See: https://chromedevtools.github.io/devtools-protocol/tot/Emulation#method-setVirtualKeyboardGeometryOverride
-var SetVirtualKeyboardGeometryOverride = cdp.Command[SetVirtualKeyboardGeometryOverrideParams, cdp.Empty]{Method: CommandSetVirtualKeyboardGeometryOverride}
 
 // SetDeviceMetricsOverrideParams are the parameters of the command
 // Emulation.setDeviceMetricsOverride.
@@ -540,12 +522,12 @@ var GetScreenInfos = cdp.Command[cdp.Empty, GetScreenInfosResult]{Method: Comman
 
 // AddScreenParams are the parameters of the command Emulation.addScreen.
 type AddScreenParams struct {
-	Left             int64           `json:"left"`                                // Offset of the left edge of the screen in pixels.
-	Top              int64           `json:"top"`                                 // Offset of the top edge of the screen in pixels.
-	Width            int64           `json:"width"`                               // The width of the screen in pixels.
-	Height           int64           `json:"height"`                              // The height of the screen in pixels.
-	WorkAreaInsets   *WorkAreaInsets `json:"workAreaInsets,omitempty,omitzero"`   // Specifies the screen's work area. Default is entire screen.
-	DevicePixelRatio float64         `json:"devicePixelRatio,omitempty,omitzero"` // Specifies the screen's device pixel ratio. Default is 1.
+	Left             int64           `json:"left"`                                // Offset of the left edge of the screen in pixels. Must be between -10000000 and 10000000.
+	Top              int64           `json:"top"`                                 // Offset of the top edge of the screen in pixels. Must be between -10000000 and 10000000.
+	Width            int64           `json:"width"`                               // The width of the screen in pixels. Must be between 1 and 16384.
+	Height           int64           `json:"height"`                              // The height of the screen in pixels. Must be between 1 and 16384.
+	WorkAreaInsets   *WorkAreaInsets `json:"workAreaInsets,omitempty,omitzero"`   // Specifies the screen's work area. Default is entire screen. Inset values must be between 0 and 16384 and leave a non-empty work area.
+	DevicePixelRatio float64         `json:"devicePixelRatio,omitempty,omitzero"` // Specifies the screen's device pixel ratio. Default is 1. Must be between 0.5 and 100 (integral on macOS).
 	Rotation         int64           `json:"rotation,omitempty,omitzero"`         // Specifies the screen's rotation angle. Available values are 0, 90, 180 and 270. Default is 0.
 	ColorDepth       int64           `json:"colorDepth,omitempty,omitzero"`       // Specifies the screen's color depth in bits. Default is 24.
 	Label            string          `json:"label,omitempty,omitzero"`            // Specifies the descriptive label for the screen. Default is none.
@@ -566,12 +548,12 @@ var AddScreen = cdp.Command[AddScreenParams, AddScreenResult]{Method: CommandAdd
 // Emulation.updateScreen.
 type UpdateScreenParams struct {
 	ScreenID         ScreenID        `json:"screenId"`                            // Target screen identifier.
-	Left             *int64          `json:"left,omitempty,omitzero"`             // Offset of the left edge of the screen in pixels.
-	Top              *int64          `json:"top,omitempty,omitzero"`              // Offset of the top edge of the screen in pixels.
-	Width            int64           `json:"width,omitempty,omitzero"`            // The width of the screen in pixels.
-	Height           int64           `json:"height,omitempty,omitzero"`           // The height of the screen in pixels.
-	WorkAreaInsets   *WorkAreaInsets `json:"workAreaInsets,omitempty,omitzero"`   // Specifies the screen's work area.
-	DevicePixelRatio float64         `json:"devicePixelRatio,omitempty,omitzero"` // Specifies the screen's device pixel ratio.
+	Left             *int64          `json:"left,omitempty,omitzero"`             // Offset of the left edge of the screen in pixels. Must be between -10000000 and 10000000.
+	Top              *int64          `json:"top,omitempty,omitzero"`              // Offset of the top edge of the screen in pixels. Must be between -10000000 and 10000000.
+	Width            int64           `json:"width,omitempty,omitzero"`            // The width of the screen in pixels. Must be between 1 and 16384.
+	Height           int64           `json:"height,omitempty,omitzero"`           // The height of the screen in pixels. Must be between 1 and 16384.
+	WorkAreaInsets   *WorkAreaInsets `json:"workAreaInsets,omitempty,omitzero"`   // Specifies the screen's work area. Inset values must be between 0 and 16384 and leave a non-empty work area.
+	DevicePixelRatio float64         `json:"devicePixelRatio,omitempty,omitzero"` // Specifies the screen's device pixel ratio. Must be between 0.5 and 100 (integral on macOS).
 	Rotation         *int64          `json:"rotation,omitempty,omitzero"`         // Specifies the screen's rotation angle. Available values are 0, 90, 180 and 270.
 	ColorDepth       int64           `json:"colorDepth,omitempty,omitzero"`       // Specifies the screen's color depth in bits.
 	Label            string          `json:"label,omitempty,omitzero"`            // Specifies the descriptive label for the screen.
@@ -639,7 +621,6 @@ const (
 	CommandSetCPUThrottlingRate                     = "Emulation.setCPUThrottlingRate"
 	CommandSetDefaultBackgroundColorOverride        = "Emulation.setDefaultBackgroundColorOverride"
 	CommandSetSafeAreaInsetsOverride                = "Emulation.setSafeAreaInsetsOverride"
-	CommandSetVirtualKeyboardGeometryOverride       = "Emulation.setVirtualKeyboardGeometryOverride"
 	CommandSetDeviceMetricsOverride                 = "Emulation.setDeviceMetricsOverride"
 	CommandSetDevicePostureOverride                 = "Emulation.setDevicePostureOverride"
 	CommandClearDevicePostureOverride               = "Emulation.clearDevicePostureOverride"
