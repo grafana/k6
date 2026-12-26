@@ -202,7 +202,7 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 	}
 
 	// Set the body based on the form values
-	values := form.SerializeObject()
+	values := formValues(rt, form)
 
 	// Set the name + value of the submit button
 	submit := form.Find(submitSelector)
@@ -218,7 +218,9 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 	if requestMethod == http.MethodGet {
 		q := url.Values{}
 		for k, v := range values {
-			q.Add(k, v.String())
+			for _, el := range splitValue(rt, v) {
+				q.Add(k, el.String())
+			}
 		}
 		requestURL.RawQuery = q.Encode()
 		return res.client.Request(requestMethod, rt.ToValue(requestURL.String()), sobek.Null(), requestParams)
@@ -227,6 +229,45 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 		requestMethod, rt.ToValue(requestURL.String()),
 		rt.ToValue(values), requestParams,
 	)
+}
+
+// formValues returns the values of the form's controls by name. A name with more than one value,
+// from controls that share it or from a select with several selected options, holds an array.
+func formValues(rt *sobek.Runtime, form html.Selection) map[string]sobek.Value {
+	byName := make(map[string][]any)
+	for _, field := range form.SerializeArray() {
+		for _, v := range splitValue(rt, field.Value) {
+			byName[field.Name] = append(byName[field.Name], v.Export())
+		}
+	}
+
+	values := make(map[string]sobek.Value, len(byName))
+	for name, v := range byName {
+		if len(v) == 1 {
+			values[name] = rt.ToValue(v[0])
+		} else {
+			values[name] = rt.ToValue(v)
+		}
+	}
+	return values
+}
+
+// splitValue returns the elements of v if it is an array, and v itself otherwise.
+func splitValue(rt *sobek.Runtime, v sobek.Value) []sobek.Value {
+	var values []sobek.Value
+	switch arr := v.Export().(type) {
+	case []string:
+		for _, el := range arr {
+			values = append(values, rt.ToValue(el))
+		}
+	case []any:
+		for _, el := range arr {
+			values = append(values, rt.ToValue(el))
+		}
+	default:
+		values = append(values, v)
+	}
+	return values
 }
 
 // ClickLink parses the body as an html, looks for a link and than makes a request as if the link was
