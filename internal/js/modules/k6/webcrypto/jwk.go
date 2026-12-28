@@ -211,8 +211,10 @@ func exportECJWK(key *CryptoKey) (any, error) {
 	exported.Set("crv", curveParams.Name)
 	curveBits := curveParams.BitSize
 
-	exported.Set("x", base64URLEncode(x.Bytes()))
-	exported.Set("y", base64URLEncode(y.Bytes()))
+	// RFC 7518 sections 6.2.1.2 and 6.2.1.3: x and y are the full-length octet strings of the
+	// coordinates, so keep the leading zero bytes that big.Int.Bytes() drops.
+	exported.Set("x", encodeCurveBigInt(x, curveBits))
+	exported.Set("y", encodeCurveBigInt(y, curveBits))
 
 	if d != nil {
 		exported.Set("d", encodeCurveBigInt(d, curveBits))
