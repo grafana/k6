@@ -272,9 +272,12 @@ func (lt *loadedTest) Imports() []string {
 	return append([]string(nil), lt.imports...)
 }
 
-func (lt *loadedTest) makeArchive() *lib.Archive {
-	arc := lt.initRunner.MakeArchive()
-	arc.Dependencies = lt.preManifestDependencies.toStringMap()
+// makeArchive builds the test archive with the consolidated options, regardless of the options
+// currently set on the runner. Derived options would add scenarios that conflict with shortcuts.
+func (lct *loadedAndConfiguredTest) makeArchive() *lib.Archive {
+	arc := lct.initRunner.MakeArchive()
+	arc.Options = lct.consolidatedConfig.Options
+	arc.Dependencies = lct.preManifestDependencies.toStringMap()
 	return arc
 }
 
