@@ -2566,6 +2566,146 @@ func TestPageOnRequest(t *testing.T) {
 	}
 }
 
+func TestRequestResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waits_for_response_in_page_on_request", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withHTTPServer())
+		tb.withHandler("/hello", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := fmt.Fprint(w, "ok")
+			require.NoError(t, err)
+		})
+
+		tb.vu.ActivateVU()
+		tb.vu.StartIteration(t)
+		defer tb.vu.EndIteration(t)
+
+		gv, err := tb.vu.RunAsync(t, `
+			const page = await browser.newPage();
+			const resultPromise = new Promise((resolve, reject) => {
+				page.on('request', async (request) => {
+					try {
+						if (!request.url().includes('/hello')) {
+							return;
+						}
+						const response = await request.response();
+						resolve({
+							isNull: response === null,
+							status: response ? response.status() : null,
+							url: response ? response.url() : null,
+						});
+					} catch (e) {
+						reject(e);
+					}
+				});
+			});
+			await page.goto('%s');
+			const result = await resultPromise;
+			await page.close();
+			return result;
+		`, tb.url("/hello"))
+		require.NoError(t, err)
+
+		got := k6test.ToPromise(t, gv)
+		require.Equal(t, sobek.PromiseStateFulfilled, got.State())
+
+		result := got.Result().ToObject(tb.vu.Runtime())
+		assert.False(t, result.Get("isNull").ToBoolean())
+		assert.Equal(t, int64(http.StatusOK), result.Get("status").ToInteger())
+		assert.Contains(t, result.Get("url").String(), "/hello")
+	})
+
+	t.Run("returns_null_when_request_fails_without_response", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withHTTPServer())
+		tb.withHandler("/home", func(w http.ResponseWriter, _ *http.Request) {
+			_, err := fmt.Fprint(w, `<!DOCTYPE html>
+<html>
+<body>
+    <script>
+        fetch('/api/fail').catch(() => {});
+    </script>
+</body>
+</html>`)
+			require.NoError(t, err)
+		})
+		tb.withHandler("/api/fail", func(_ http.ResponseWriter, _ *http.Request) {
+			panic(http.ErrAbortHandler)
+		})
+
+		tb.vu.ActivateVU()
+		tb.vu.StartIteration(t)
+		defer tb.vu.EndIteration(t)
+
+		gv, err := tb.vu.RunAsync(t, `
+			const page = await browser.newPage();
+			const resultPromise = new Promise((resolve, reject) => {
+				page.on('request', async (request) => {
+					try {
+						if (!request.url().includes('/api/fail')) {
+							return;
+						}
+						const response = await request.response();
+						resolve(response === null);
+					} catch (e) {
+						reject(e);
+					}
+				});
+			});
+			await page.goto('%s', { waitUntil: 'networkidle' });
+			const result = await resultPromise;
+			await page.close();
+			return result;
+		`, tb.url("/home"))
+		require.NoError(t, err)
+
+		got := k6test.ToPromise(t, gv)
+		require.Equal(t, sobek.PromiseStateFulfilled, got.State())
+		assert.True(t, got.Result().ToBoolean())
+	})
+
+	t.Run("returns_immediately_when_response_already_arrived", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newTestBrowser(t, withHTTPServer())
+		tb.withHandler("/hello", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := fmt.Fprint(w, "ok")
+			require.NoError(t, err)
+		})
+
+		tb.vu.ActivateVU()
+		tb.vu.StartIteration(t)
+		defer tb.vu.EndIteration(t)
+
+		gv, err := tb.vu.RunAsync(t, `
+			const page = await browser.newPage();
+			const response = await page.goto('%s');
+			const request = response.request();
+			const again = await request.response();
+			await page.close();
+			return {
+				isNull: again === null,
+				status: again ? again.status() : null,
+				sameStatus: again ? again.status() === response.status() : false,
+			};
+		`, tb.url("/hello"))
+		require.NoError(t, err)
+
+		got := k6test.ToPromise(t, gv)
+		require.Equal(t, sobek.PromiseStateFulfilled, got.State())
+
+		result := got.Result().ToObject(tb.vu.Runtime())
+		assert.False(t, result.Get("isNull").ToBoolean())
+		assert.Equal(t, int64(http.StatusOK), result.Get("status").ToInteger())
+		assert.True(t, result.Get("sameStatus").ToBoolean())
+	})
+}
+
 type request struct {
 	AllHeaders           map[string]string   `json:"allHeaders"`
 	AcceptLanguageHeader string              `json:"acceptLanguageHeader"`

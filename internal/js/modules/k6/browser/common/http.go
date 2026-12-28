@@ -91,6 +91,10 @@ type Request struct {
 	// raw headers wait on it; see waitForRawHeaders.
 	rawHeadersCh   chan struct{}
 	rawHeadersOnce sync.Once
+	// responseSettledCh is closed once this request has a response, has
+	// finished loading, or has failed. request.response() waits on it.
+	responseSettledCh   chan struct{}
+	responseSettledOnce sync.Once
 	// For now we're only going to work with the 0th entry of postDataEntries.
 	// We've not been able to reproduce a situation where more than one entry
 	// occupies the slice. Once we have a better idea of when more than one
@@ -179,6 +183,7 @@ func NewRequest(ctx context.Context, logger *log.Logger, rp NewRequestParams) (*
 		headers:             make(map[string][]string, len(ev.Request.Headers)),
 		ctx:                 ctx,
 		rawHeadersCh:        make(chan struct{}),
+		responseSettledCh:   make(chan struct{}),
 		tagsAndMeta:         rp.tagsAndMeta,
 		networkOperation:    rp.networkOperation,
 	}
@@ -441,8 +446,41 @@ func (r *Request) ResourceType() string {
 	return r.resourceType
 }
 
+// setResponse stores the response and unblocks waiters of WaitForResponse.
+func (r *Request) setResponse(resp *Response) {
+	r.responseMu.Lock()
+	r.response = resp
+	r.responseMu.Unlock()
+	r.markResponseSettled()
+}
+
+// markResponseSettled unblocks readers waiting for the request's response.
+// It is called once a response has been received, or once the request has
+// finished or failed (so a missing response is known to stay missing).
+func (r *Request) markResponseSettled() {
+	r.responseSettledOnce.Do(func() { close(r.responseSettledCh) })
+}
+
+// WaitForResponse blocks until the request has received a response, finished,
+// or failed, or until the request context is done, whichever comes first.
+// If the response is already available it returns immediately.
+func (r *Request) WaitForResponse() {
+	if r.Response() != nil {
+		return
+	}
+	if r.responseSettledCh == nil {
+		return
+	}
+	select {
+	case <-r.responseSettledCh:
+	case <-r.ctx.Done():
+	}
+}
+
 // Response returns the response for the request, if received.
 func (r *Request) Response() *Response {
+	r.responseMu.RLock()
+	defer r.responseMu.RUnlock()
 	return r.response
 }
 

@@ -404,9 +404,7 @@ func (m *NetworkManager) handleRequestRedirect(
 ) {
 	resp := NewHTTPResponse(m.ctx, req, redirectResponse, timestamp)
 	m.extraInfoTracker.processResponse(req.requestID, resp, hasExtraInfo)
-	req.responseMu.Lock()
-	req.response = resp
-	req.responseMu.Unlock()
+	req.setResponse(resp)
 	req.redirectChain = append(req.redirectChain, req)
 
 	// Emit the response metrics once the raw headers are resolved, off the
@@ -519,6 +517,7 @@ func (m *NetworkManager) onLoadingFailed(event *network.EventLoadingFailed) {
 	m.deleteRequestByID(event.RequestID)
 	m.extraInfoTracker.loadingFailed(event.RequestID)
 	req.resolveRawHeaders()
+	req.markResponseSettled()
 	m.frameManager.requestFailed(req, event.Canceled)
 }
 
@@ -533,6 +532,7 @@ func (m *NetworkManager) onLoadingFinished(event *network.EventLoadingFinished) 
 	m.deleteRequestByID(event.RequestID)
 	m.extraInfoTracker.loadingFinished(event.RequestID)
 	req.resolveRawHeaders()
+	req.markResponseSettled()
 	m.frameManager.requestFinished(req)
 	m.eventInterceptor.onRequestFinished(req)
 
@@ -869,9 +869,7 @@ func (m *NetworkManager) onResponseReceived(event *network.EventResponseReceived
 	}
 	resp := NewHTTPResponse(m.ctx, req, event.Response, event.Timestamp)
 	m.extraInfoTracker.processResponse(event.RequestID, resp, event.HasExtraInfo)
-	req.responseMu.Lock()
-	req.response = resp
-	req.responseMu.Unlock()
+	req.setResponse(resp)
 
 	m.logger.Debugf("FrameManager:onResponseReceived", "rid:%s rurl:%s", event.RequestID, resp.URL())
 
