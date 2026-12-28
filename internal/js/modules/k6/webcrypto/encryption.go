@@ -1,6 +1,7 @@
 package webcrypto
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 
@@ -56,5 +57,25 @@ func newEncryptDecrypter(
 		return nil, NewError(SyntaxError, errMsg)
 	}
 
+	// ExportTo makes the byte slices share memory with the script's buffers, and the
+	// operation reads them later, from another goroutine. Copy them now, so changing the
+	// buffers once the method has returned has no effect, as the specification requires.
+	copyParamsBuffers(ed)
+
 	return ed, nil
+}
+
+// copyParamsBuffers replaces the byte slices of the given algorithm parameters with copies.
+func copyParamsBuffers(ed EncryptDecrypter) {
+	switch p := ed.(type) {
+	case *AESCBCParams:
+		p.Iv = bytes.Clone(p.Iv)
+	case *AESCTRParams:
+		p.Counter = bytes.Clone(p.Counter)
+	case *AESGCMParams:
+		p.Iv = bytes.Clone(p.Iv)
+		p.AdditionalData = bytes.Clone(p.AdditionalData)
+	case *RSAOaepParams:
+		p.Label = bytes.Clone(p.Label)
+	}
 }

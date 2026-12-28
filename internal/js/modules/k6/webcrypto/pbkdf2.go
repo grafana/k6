@@ -1,6 +1,7 @@
 package webcrypto
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 
 	"github.com/grafana/sobek"
@@ -95,6 +96,10 @@ func newPBKDF2DeriveParams(rt *sobek.Runtime, normalized Algorithm, params sobek
 	if err != nil {
 		return nil, err
 	}
+
+	// The salt shares memory with the script's buffer, and the derivation runs later in
+	// another goroutine, so copy it now.
+	byteSalt = bytes.Clone(byteSalt)
 
 	return &PBKDF2Params{
 		Name:       normalized.Name,
