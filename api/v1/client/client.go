@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -109,6 +110,9 @@ func (c *Client) CallAPI(ctx context.Context, method string, rel *url.URL, body,
 		var errs v1.ErrorResponse
 		if err := json.Unmarshal(data, &errs); err != nil {
 			return err
+		}
+		if len(errs.Errors) == 0 {
+			return fmt.Errorf("unexpected HTTP status %d: %s", res.StatusCode, string(data))
 		}
 		return errs.Errors[0]
 	}
