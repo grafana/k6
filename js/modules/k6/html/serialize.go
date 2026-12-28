@@ -67,9 +67,9 @@ func (s Selection) Serialize() string {
 		value := formValue.Value.Export()
 		switch v := value.(type) {
 		case string:
-			urlValues.Set(formValue.Name, v)
+			urlValues.Add(formValue.Name, v)
 		case []string:
-			urlValues[formValue.Name] = v
+			urlValues[formValue.Name] = append(urlValues[formValue.Name], v...)
 		}
 	}
 	return urlValues.Encode()

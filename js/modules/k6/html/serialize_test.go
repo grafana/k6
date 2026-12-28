@@ -205,3 +205,24 @@ func TestSerializeBooleanAttributes(t *testing.T) {
 		assert.Equal(t, "checkbox_bare=a&checkbox_empty=b&radio_bare=c&text_enabled=g", v.String())
 	}
 }
+
+func TestSerializeRepeatedNames(t *testing.T) {
+	t.Parallel()
+
+	rt := getTestRuntimeWithDoc(t, `
+	<form>
+		<input type="checkbox" name="topping" value="bacon" checked>
+		<input type="checkbox" name="topping" value="cheese">
+		<input type="checkbox" name="topping" value="onion" checked>
+		<select name="size" multiple>
+			<option selected>small</option>
+			<option selected>large</option>
+		</select>
+		<input type="hidden" name="size" value="other">
+	</form>`)
+
+	v, err := rt.RunString(`doc.find("form").serialize()`)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "size=small&size=large&size=other&topping=bacon&topping=onion", v.String())
+	}
+}
