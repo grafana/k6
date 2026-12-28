@@ -298,3 +298,95 @@ func TestEnabledTagsTextUnmarshal(t *testing.T) {
 		require.Equal(t, expected, *set)
 	}
 }
+
+func TestTagSetLenIterateAll(t *testing.T) {
+	t.Parallel()
+
+	var nilTags *TagSet
+	assert.Equal(t, 0, nilTags.Len())
+	nilTags.Iterate(func(_, _ string) {
+		t.Fatal("nil TagSet Iterate should not call fn")
+	})
+	for range nilTags.All() {
+		t.Fatal("nil TagSet All should not yield")
+	}
+
+	r := NewRegistry()
+	root := r.RootTagSet()
+	assert.Equal(t, 0, root.Len())
+
+	root.Iterate(func(_, _ string) {
+		t.Fatal("empty TagSet Iterate should not call fn")
+	})
+	for range root.All() {
+		t.Fatal("empty TagSet All should not yield")
+	}
+
+	expected := map[string]string{
+		"tag1": "val1",
+		"tag2": "val2",
+		"tag3": "val3",
+	}
+	tags := root.WithTagsFromMap(expected)
+	assert.Equal(t, len(expected), tags.Len())
+
+	gotIterate := make(map[string]string, tags.Len())
+	tags.Iterate(func(k, v string) {
+		gotIterate[k] = v
+	})
+	assert.Equal(t, expected, gotIterate)
+
+	gotAll := make(map[string]string, tags.Len())
+	for k, v := range tags.All() {
+		gotAll[k] = v
+	}
+	assert.Equal(t, expected, gotAll)
+
+	// Verify early exit from All stops iteration cleanly.
+	count := 0
+	for range tags.All() {
+		count++
+		break
+	}
+	assert.Equal(t, 1, count)
+}
+
+func BenchmarkTagSetIteration(b *testing.B) {
+	tags := NewRegistry().RootTagSet()
+	for i := range 10 {
+		tags = tags.With(fmt.Sprintf("tag%d", i), fmt.Sprintf("value%d", i))
+	}
+
+	b.Run("Map", func(b *testing.B) {
+		b.ReportAllocs()
+		var n int
+		for b.Loop() {
+			for k, v := range tags.Map() {
+				n += len(k) + len(v)
+			}
+		}
+		_ = n
+	})
+
+	b.Run("Iterate", func(b *testing.B) {
+		b.ReportAllocs()
+		var n int
+		for b.Loop() {
+			tags.Iterate(func(k, v string) {
+				n += len(k) + len(v)
+			})
+		}
+		_ = n
+	})
+
+	b.Run("All", func(b *testing.B) {
+		b.ReportAllocs()
+		var n int
+		for b.Loop() {
+			for k, v := range tags.All() {
+				n += len(k) + len(v)
+			}
+		}
+		_ = n
+	})
+}
