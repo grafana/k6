@@ -79,6 +79,8 @@ func newTestNetworkManager(t *testing.T, k6opts k6lib.Options) (*NetworkManager,
 		reqIDToRequest:                map[network.RequestID]*Request{},
 		reqIDToRequestWillBeSentEvent: make(map[network.RequestID]*network.EventRequestWillBeSent),
 		reqIDToRequestPausedEvent:     make(map[network.RequestID]*fetch.EventRequestPaused),
+		extraInfoTracker:              newExtraInfoTracker(),
+		eventInterceptor:              &EventInterceptorMock{},
 	}
 
 	return nm, session
@@ -690,4 +692,79 @@ func TestCredentials_IsEmpty(t *testing.T) {
 			assert.Equal(t, tc.expected, tc.creds.IsEmpty())
 		})
 	}
+}
+
+func TestNetworkManagerWaitForResponse(t *testing.T) {
+	t.Parallel()
+
+	attachRequest := func(t *testing.T, nm *NetworkManager, reqID network.RequestID) *Request {
+		t.Helper()
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		req := newTestRequest(t, vu.Context())
+		req.requestID = reqID
+		nm.reqsMu.Lock()
+		nm.reqIDToRequest[reqID] = req
+		nm.reqsMu.Unlock()
+		return req
+	}
+
+	t.Run("response_received_unblocks_waiter", func(t *testing.T) {
+		t.Parallel()
+
+		nm, _ := newTestNetworkManager(t, k6lib.Options{})
+		const reqID = network.RequestID("wait-resp")
+		req := attachRequest(t, nm, reqID)
+
+		got := make(chan *Response, 1)
+		go func() {
+			req.WaitForResponse()
+			got <- req.Response()
+		}()
+
+		nm.onResponseReceived(&network.EventResponseReceived{
+			RequestID: reqID,
+			Response: &network.Response{
+				URL:    "https://test/get",
+				Status: 200,
+			},
+			Timestamp: cdp.MonotonicTime(float64(time.Now().UnixNano()) / 1e9),
+		})
+
+		select {
+		case resp := <-got:
+			require.NotNil(t, resp)
+			assert.Equal(t, int64(200), resp.Status())
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse did not return after ResponseReceived")
+		}
+	})
+
+	t.Run("loading_failed_unblocks_waiter_with_nil_response", func(t *testing.T) {
+		t.Parallel()
+
+		nm, _ := newTestNetworkManager(t, k6lib.Options{})
+		const reqID = network.RequestID("wait-fail")
+		req := attachRequest(t, nm, reqID)
+
+		got := make(chan *Response, 1)
+		go func() {
+			req.WaitForResponse()
+			got <- req.Response()
+		}()
+
+		nm.onLoadingFailed(&network.EventLoadingFailed{
+			RequestID: reqID,
+			Timestamp: cdp.MonotonicTime(float64(time.Now().UnixNano()) / 1e9),
+			ErrorText: "net::ERR_FAILED",
+		})
+
+		select {
+		case resp := <-got:
+			assert.Nil(t, resp)
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse did not return after LoadingFailed")
+		}
+	})
 }

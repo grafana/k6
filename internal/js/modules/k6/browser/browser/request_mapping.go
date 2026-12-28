@@ -63,6 +63,11 @@ func mapRequest(vu moduleVU, r *common.Request) mapping {
 		"resourceType": passiveCall(r.ResourceType),
 		"response": passiveCall(func() *sobek.Promise {
 			return promise(vu, func() (any, error) {
+				// Wait off the JS event loop until the response arrives or the
+				// request finishes/fails. Returning immediately would yield null
+				// when called from page.on('request'), before CDP has delivered
+				// the response.
+				r.WaitForResponse()
 				resp := r.Response()
 				if resp == nil {
 					return nil, nil

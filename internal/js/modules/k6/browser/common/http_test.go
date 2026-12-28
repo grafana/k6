@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,137 @@ func TestRequest(t *testing.T) {
 		assert.Equal(t,
 			HTTPMessageSize{Headers: int64(33), Body: int64(5)},
 			req.Size())
+	})
+}
+
+func newTestRequest(t *testing.T, ctx context.Context) *Request {
+	t.Helper()
+
+	ts := cdp.MonotonicTime(float64(time.Now().UnixNano()) / 1e9)
+	wt := cdp.TimeSinceEpoch(float64(time.Now().UnixNano()) / 1e9)
+	req, err := NewRequest(ctx, log.NewNullLogger(), NewRequestParams{
+		event: &network.EventRequestWillBeSent{
+			RequestID: network.RequestID("1234"),
+			Request: &network.Request{
+				URL:    "https://test/get",
+				Method: "GET",
+			},
+			Timestamp: ts,
+			WallTime:  wt,
+		},
+	})
+	require.NoError(t, err)
+	return req
+}
+
+func TestRequestWaitForResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waits_until_response_arrives", func(t *testing.T) {
+		t.Parallel()
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		req := newTestRequest(t, vu.Context())
+		resp := NewHTTPResponse(vu.Context(), req, &network.Response{
+			URL:    "https://test/get",
+			Status: 200,
+		}, cdp.MonotonicTime(float64(time.Now().UnixNano())/1e9))
+
+		got := make(chan *Response, 1)
+		go func() {
+			req.WaitForResponse()
+			got <- req.Response()
+		}()
+
+		select {
+		case r := <-got:
+			t.Fatalf("WaitForResponse returned before the response arrived: %v", r)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		req.setResponse(resp)
+
+		select {
+		case r := <-got:
+			require.Same(t, resp, r)
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse did not return after the response arrived")
+		}
+	})
+
+	t.Run("returns_nil_when_request_fails_without_response", func(t *testing.T) {
+		t.Parallel()
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		req := newTestRequest(t, vu.Context())
+
+		got := make(chan *Response, 1)
+		go func() {
+			req.WaitForResponse()
+			got <- req.Response()
+		}()
+
+		req.setErrorText("net::ERR_FAILED")
+		req.markResponseSettled()
+
+		select {
+		case r := <-got:
+			assert.Nil(t, r)
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse did not return after the request failed")
+		}
+	})
+
+	t.Run("returns_immediately_when_response_already_present", func(t *testing.T) {
+		t.Parallel()
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		req := newTestRequest(t, vu.Context())
+		resp := NewHTTPResponse(vu.Context(), req, &network.Response{
+			URL:    "https://test/get",
+			Status: 200,
+		}, cdp.MonotonicTime(float64(time.Now().UnixNano())/1e9))
+		req.setResponse(resp)
+
+		done := make(chan struct{})
+		go func() {
+			req.WaitForResponse()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			assert.Same(t, resp, req.Response())
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse blocked even though the response was already present")
+		}
+	})
+
+	t.Run("unblocks_when_request_context_is_cancelled", func(t *testing.T) {
+		t.Parallel()
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		ctx, cancel := context.WithCancel(vu.Context())
+		req := newTestRequest(t, ctx)
+
+		done := make(chan struct{})
+		go func() {
+			req.WaitForResponse()
+			close(done)
+		}()
+
+		cancel()
+
+		select {
+		case <-done:
+			assert.Nil(t, req.Response())
+		case <-time.After(time.Second):
+			t.Fatal("WaitForResponse did not return after context cancellation")
+		}
 	})
 }
 
