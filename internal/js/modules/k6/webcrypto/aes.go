@@ -670,10 +670,7 @@ func pKCS7Pad(plaintext []byte, blockSize int) ([]byte, error) {
 		return nil, ErrInvalidBlockSize
 	}
 
-	if len(plaintext) == 0 {
-		return nil, ErrInvalidPkcs7Data
-	}
-
+	// An empty plaintext is valid: it is padded to one full block of padding bytes.
 	l := len(plaintext)
 	padding := blockSize - (l % blockSize)
 	paddingText := bytes.Repeat([]byte{byte(padding)}, padding) //nolint:gosec
