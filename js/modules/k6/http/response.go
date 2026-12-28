@@ -188,7 +188,12 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 		common.Throw(rt, err)
 	}
 
-	actionAttr := form.Attr("action")
+	// The submit button's formaction, if set, overrides the form's action
+	submit := form.Find(submitSelector)
+	actionAttr := submit.Attr("formaction")
+	if actionAttr == sobek.Undefined() {
+		actionAttr = form.Attr("action")
+	}
 	var requestURL *url.URL
 	if actionAttr == sobek.Undefined() {
 		// Use the url of the response if no action is set
@@ -205,7 +210,6 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 	values := form.SerializeObject()
 
 	// Set the name + value of the submit button
-	submit := form.Find(submitSelector)
 	submitName := submit.Attr("name")
 	submitValue := submit.Val()
 	if submitName != sobek.Undefined() && submitValue != sobek.Undefined() {

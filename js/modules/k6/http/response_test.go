@@ -36,6 +36,18 @@ const testGetFormHTML = `
 </body>
 `
 
+const testFormActionHTML = `
+<html>
+<body>
+	<form method="post" action="/post">
+		<input name="custname" type="text" value="smurf"/>
+		<input name="action" type="submit" value="save" formaction="/anything/save"/>
+		<input name="action" type="submit" value="next" formaction="/anything/next"/>
+		<input name="action" type="submit" value="default"/>
+	</form>
+</body>
+`
+
 const jsonData = `{"glossary": {
     "friends": [
       {"first": "Dale", "last": "Murphy", "age": 44},
@@ -162,6 +174,10 @@ func TestResponse(t *testing.T) {
 	sr := tb.Replacer.Replace
 
 	tb.Mux.HandleFunc("/myforms/get", myFormHandler)
+	tb.Mux.HandleFunc("/myforms/formaction", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(testFormActionHTML))
+	})
 	tb.Mux.HandleFunc("/json", jsonHandler)
 	tb.Mux.HandleFunc("/invalidjson", invalidJSONHandler)
 
@@ -390,6 +406,32 @@ func TestResponse(t *testing.T) {
 			`))
 			require.NoError(t, err)
 			assertRequestMetricsEmitted(t, metrics.GetBufferedSamples(samples), "GET", sr("HTTPBIN_URL/myforms/get"), 200, "")
+		})
+
+		t.Run("withFormAction", func(t *testing.T) {
+			_, err := rt.RunString(sr(`
+				var res = http.request("GET", "HTTPBIN_URL/myforms/formaction");
+				if (res.status != 200) { throw new Error("wrong status: " + res.status); }
+				res = res.submitForm({ submitSelector: '[value="next"]' })
+				if (res.status != 200) { throw new Error("wrong status: " + res.status); }
+				var data = res.json().form
+				if (data.custname[0] !== "smurf" || data.action[0] !== "next") {
+					throw new Error("incorrect body: " + JSON.stringify(data, null, 4));
+				}
+			`))
+			require.NoError(t, err)
+			assertRequestMetricsEmitted(t, metrics.GetBufferedSamples(samples), "POST", sr("HTTPBIN_URL/anything/next"), 200, "")
+		})
+
+		t.Run("withoutFormAction", func(t *testing.T) {
+			_, err := rt.RunString(sr(`
+				var res = http.request("GET", "HTTPBIN_URL/myforms/formaction");
+				if (res.status != 200) { throw new Error("wrong status: " + res.status); }
+				res = res.submitForm({ submitSelector: '[value="default"]' })
+				if (res.status != 200) { throw new Error("wrong status: " + res.status); }
+			`))
+			require.NoError(t, err)
+			assertRequestMetricsEmitted(t, metrics.GetBufferedSamples(samples), "POST", sr("HTTPBIN_URL/post"), 200, "")
 		})
 	})
 
