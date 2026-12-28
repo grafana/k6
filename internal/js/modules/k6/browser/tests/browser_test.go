@@ -92,20 +92,12 @@ func TestTmpDirCleanup(t *testing.T) {
 
 	b.Close()
 
-	// We need to wait for something (k6 browser, chromium or the os) to
-	// actually complete the removal of the directory. It's a race condition.
-	// To try to mitigate the issue, we're adding a retry which waits half a
-	// second if the dir still exits.
-	for range 5 {
-		matches, err = filepath.Glob(filepath.Join(tmpDirPath, storage.K6BrowserDataDirPattern))
-		assert.NoError(t, err)
-		if len(matches) == 0 {
-			break
-		}
-		time.Sleep(time.Millisecond * 500)
-	}
-
-	assert.Empty(t, matches, "a dir shouldn't exist which matches the pattern %q", storage.K6BrowserDataDirPattern)
+	// Chromium may finish cleaning up its profile after Close returns.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		remaining, err := filepath.Glob(filepath.Join(tmpDirPath, storage.K6BrowserDataDirPattern))
+		require.NoError(c, err)
+		assert.Empty(c, remaining)
+	}, 2500*time.Millisecond, 10*time.Millisecond)
 }
 
 func TestTmpDirCleanupOnContextClose(t *testing.T) {
