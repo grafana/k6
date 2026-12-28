@@ -603,17 +603,18 @@ func (sc *SubtleCrypto) DeriveKey(
 	)
 
 	err = func() error {
-		deriver, ki, kgl, err = getKeyInteractors(rt, algorithm, derivedKeyType)
+		normalized, err := normalizeAlgorithm(rt, algorithm, OperationIdentifierDeriveKey)
 		if err != nil {
 			return err
 		}
 
-		err = rt.ExportTo(baseKey, &privateKey)
+		deriver, ki, kgl, err = getKeyInteractors(rt, normalized, algorithm, derivedKeyType)
 		if err != nil {
 			return err
 		}
 
-		return nil
+		privateKey, err = exportBaseKey(rt, baseKey, normalized.Name)
+		return err
 	}()
 
 	promise, resolve, reject := rt.NewPromise()
@@ -662,14 +663,10 @@ func (sc *SubtleCrypto) DeriveKey(
 
 func getKeyInteractors(
 	rt *sobek.Runtime,
+	normalized Algorithm,
 	algorithm sobek.Value,
 	derivedKeyType sobek.Value,
 ) (KeyDeriver, KeyImporter, KeyGetLengther, error) {
-	normalized, err := normalizeAlgorithm(rt, algorithm, OperationIdentifierDeriveKey)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
 	normalizedDerivedKeyAlgorithmImport, err := normalizeAlgorithm(rt, derivedKeyType, OperationIdentifierImportKey)
 	if err != nil {
 		return nil, nil, nil, err
@@ -755,21 +752,8 @@ func (sc *SubtleCrypto) DeriveBits(
 			return err
 		}
 
-		err = rt.ExportTo(baseKey, &privateKey)
-		if err != nil {
-			return err
-		}
-
-		keyAlgorithmNameValue, err := traverseObject(rt, baseKey, "algorithm", "name")
-		if err != nil {
-			return err
-		}
-
-		if normalized.Name != keyAlgorithmNameValue.String() {
-			return NewError(InvalidAccessError, "algorithm name does not match baseKey algorithm name")
-		}
-
-		return nil
+		privateKey, err = exportBaseKey(rt, baseKey, normalized.Name)
+		return err
 	}()
 
 	promise, resolve, reject := rt.NewPromise()
@@ -807,6 +791,29 @@ func (sc *SubtleCrypto) DeriveBits(
 	}()
 
 	return promise, nil
+}
+
+// exportBaseKey exports the baseKey argument of deriveBits and deriveKey to a CryptoKey.
+//
+// It rejects a null or undefined baseKey with a TypeError, as exporting it would otherwise
+// silently produce a nil key, and a baseKey whose algorithm doesn't match the derivation
+// algorithm with an InvalidAccessError, as the specification requires.
+func exportBaseKey(rt *sobek.Runtime, baseKey sobek.Value, algorithmName string) (*CryptoKey, error) {
+	var key *CryptoKey
+	if err := rt.ExportTo(baseKey, &key); err != nil {
+		return nil, err
+	}
+
+	keyAlgorithmName, err := traverseObject(rt, baseKey, "algorithm", "name")
+	if err != nil {
+		return nil, err
+	}
+
+	if algorithmName != keyAlgorithmName.String() {
+		return nil, NewError(InvalidAccessError, "algorithm name does not match baseKey algorithm name")
+	}
+
+	return key, nil
 }
 
 // ImportKey imports a key: that is, it takes as input a key in an external, portable
