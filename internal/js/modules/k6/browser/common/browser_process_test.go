@@ -3,6 +3,8 @@ package common
 import (
 	"context"
 	"io"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -181,6 +183,128 @@ func TestParseDevToolsURL(t *testing.T) {
 			case <-timer.C:
 				t.Errorf("test timed out after %s", timeout)
 			}
+		})
+	}
+}
+
+func TestPrepareBrowserEnv(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	defaultConfig := filepath.Join(dataDir, ".config")
+	defaultCache := filepath.Join(dataDir, ".cache")
+
+	relDir := "relative-browser-data"
+	absRelDir, err := filepath.Abs(relDir)
+	require.NoError(t, err)
+	absRelConfig := filepath.Join(absRelDir, ".config")
+	absRelCache := filepath.Join(absRelDir, ".cache")
+
+	testCases := []struct {
+		name     string
+		baseEnv  []string
+		dataDir  string
+		wantEnv  []string
+		wantDirs []string
+	}{
+		{
+			name:    "unset_both",
+			baseEnv: []string{"PATH=/usr/bin", "HOME=/home/k6"},
+			dataDir: dataDir,
+			wantEnv: []string{
+				"PATH=/usr/bin",
+				"HOME=/home/k6",
+				xdgConfigHomeEnv + "=" + defaultConfig,
+				xdgCacheHomeEnv + "=" + defaultCache,
+			},
+			wantDirs: []string{defaultConfig, defaultCache},
+		},
+		{
+			name:    "preserves_existing_values",
+			baseEnv: []string{"XDG_CONFIG_HOME=/custom/config", "XDG_CACHE_HOME=/custom/cache"},
+			dataDir: dataDir,
+			wantEnv: []string{"XDG_CONFIG_HOME=/custom/config", "XDG_CACHE_HOME=/custom/cache"},
+		},
+		{
+			name:    "preserves_config_defaults_cache",
+			baseEnv: []string{"XDG_CONFIG_HOME=/custom/config"},
+			dataDir: dataDir,
+			wantEnv: []string{
+				"XDG_CONFIG_HOME=/custom/config",
+				xdgCacheHomeEnv + "=" + defaultCache,
+			},
+			wantDirs: []string{defaultCache},
+		},
+		{
+			name:    "preserves_cache_defaults_config",
+			baseEnv: []string{"XDG_CACHE_HOME=/custom/cache"},
+			dataDir: dataDir,
+			wantEnv: []string{
+				"XDG_CACHE_HOME=/custom/cache",
+				xdgConfigHomeEnv + "=" + defaultConfig,
+			},
+			wantDirs: []string{defaultConfig},
+		},
+		{
+			name:    "replaces_empty_values",
+			baseEnv: []string{"XDG_CONFIG_HOME=", "XDG_CACHE_HOME="},
+			dataDir: dataDir,
+			wantEnv: []string{
+				xdgConfigHomeEnv + "=" + defaultConfig,
+				xdgCacheHomeEnv + "=" + defaultCache,
+			},
+			wantDirs: []string{defaultConfig, defaultCache},
+		},
+		{
+			name: "duplicate_entries_last_wins",
+			baseEnv: []string{
+				"XDG_CONFIG_HOME=",
+				"XDG_CONFIG_HOME=/custom/config",
+				"XDG_CACHE_HOME=/old",
+				"XDG_CACHE_HOME=",
+			},
+			dataDir: dataDir,
+			wantEnv: []string{
+				"XDG_CONFIG_HOME=",
+				"XDG_CONFIG_HOME=/custom/config",
+				"XDG_CACHE_HOME=/old",
+				xdgCacheHomeEnv + "=" + defaultCache,
+			},
+			wantDirs: []string{defaultCache},
+		},
+		{
+			name:    "empty_data_dir_noop",
+			baseEnv: []string{"HOME=/home/k6"},
+			dataDir: "",
+			wantEnv: []string{"HOME=/home/k6"},
+		},
+		{
+			name:    "relative_data_dir_resolved_to_abs",
+			baseEnv: []string{"HOME=/home/k6"},
+			dataDir: relDir,
+			wantEnv: []string{
+				"HOME=/home/k6",
+				xdgConfigHomeEnv + "=" + absRelConfig,
+				xdgCacheHomeEnv + "=" + absRelCache,
+			},
+			wantDirs: []string{absRelConfig, absRelCache},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			origBase := slices.Clone(tc.baseEnv)
+			gotEnv, gotDirs := prepareBrowserEnv(tc.baseEnv, tc.dataDir)
+
+			assert.Equal(t, tc.wantEnv, gotEnv)
+			if len(tc.wantDirs) == 0 {
+				assert.Empty(t, gotDirs)
+			} else {
+				assert.Equal(t, tc.wantDirs, gotDirs)
+			}
+			assert.Equal(t, origBase, tc.baseEnv, "baseEnv must not be mutated")
 		})
 	}
 }
