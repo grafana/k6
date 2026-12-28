@@ -272,43 +272,30 @@ func (scs ScenarioConfigs) GetFullExecutionRequirements(et *ExecutionTuple) []Ex
 		return trackedSteps[a].TimeOffset < trackedSteps[b].TimeOffset
 	})
 
-	// Go through all of the sorted steps from all of the executors, and
-	// build a new list of execution steps that consolidates all of their
-	// requirements. If multiple executors have an execution step at exactly
-	// the same time offset, they will be combined into a single new execution
-	// step with the sum of the values from the previous ones.
-	currentTimeOffset := time.Duration(0)
+	// Update the totals by replacing the previous requirements of each executor
+	// instead of summing all executors' requirements after every step.
+	// Preserve the order of changes at the same offset: intermediate steps may
+	// contribute to the peak VU requirements, e.g. with zero-duration stages.
 	currentPlannedVUs := make([]uint64, len(scs))
 	currentMaxUnplannedVUs := make([]uint64, len(scs))
-	sum := func(data []uint64) (result uint64) { // sigh...
-		for _, val := range data {
-			result += val
-		}
-		return result
-	}
+	var totalPlannedVUs, totalMaxUnplannedVUs uint64
 	consolidatedSteps := []ExecutionStep{}
-	addCurrentStepIfDifferent := func() {
-		newPlannedVUs := sum(currentPlannedVUs)
-		newMaxUnplannedVUs := sum(currentMaxUnplannedVUs)
-		stepsLen := len(consolidatedSteps)
-		if stepsLen == 0 ||
-			consolidatedSteps[stepsLen-1].PlannedVUs != newPlannedVUs ||
-			consolidatedSteps[stepsLen-1].MaxUnplannedVUs != newMaxUnplannedVUs {
-			consolidatedSteps = append(consolidatedSteps, ExecutionStep{
-				TimeOffset:      currentTimeOffset,
-				PlannedVUs:      newPlannedVUs,
-				MaxUnplannedVUs: newMaxUnplannedVUs,
-			})
-		}
-	}
 	for _, step := range trackedSteps {
-		// TODO: optimize by skipping some steps
-		// If the time offset is different, create a new step with the current values
-
-		currentTimeOffset = step.TimeOffset
+		totalPlannedVUs = totalPlannedVUs - currentPlannedVUs[step.configID] + step.PlannedVUs
+		totalMaxUnplannedVUs = totalMaxUnplannedVUs - currentMaxUnplannedVUs[step.configID] + step.MaxUnplannedVUs
 		currentPlannedVUs[step.configID] = step.PlannedVUs
 		currentMaxUnplannedVUs[step.configID] = step.MaxUnplannedVUs
-		addCurrentStepIfDifferent()
+
+		stepsLen := len(consolidatedSteps)
+		if stepsLen == 0 ||
+			consolidatedSteps[stepsLen-1].PlannedVUs != totalPlannedVUs ||
+			consolidatedSteps[stepsLen-1].MaxUnplannedVUs != totalMaxUnplannedVUs {
+			consolidatedSteps = append(consolidatedSteps, ExecutionStep{
+				TimeOffset:      step.TimeOffset,
+				PlannedVUs:      totalPlannedVUs,
+				MaxUnplannedVUs: totalMaxUnplannedVUs,
+			})
+		}
 	}
 	return consolidatedSteps
 }
