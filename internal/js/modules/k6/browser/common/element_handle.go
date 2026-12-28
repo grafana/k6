@@ -660,7 +660,7 @@ func (h *ElementHandle) stepIntoFrame(
 		return nil, "", ErrElementNotVisible
 	}
 
-	frame, err := iframeHandle.ContentFrame()
+	frame, err := iframeHandle.contentFrame(apiCtx)
 	if err != nil {
 		return nil, "", fmt.Errorf("getting iframe frame: %w", err)
 	}
@@ -684,18 +684,18 @@ func (h *ElementHandle) waitForSelector(
 	if frameNavIndex != -1 {
 		// Strict is true because we assume the user is interested in the element
 		// in the frame and not the frame it is in.
-		opts := &FrameWaitForSelectorOptions{
+		iframeOpts := &FrameWaitForSelectorOptions{
 			State:   DOMElementStateAttached,
 			Timeout: opts.Timeout,
 			Strict:  true,
 		}
 
-		frame, afterFrameSelector, err := h.stepIntoFrame(apiCtx, parsedSelector, frameNavIndex, opts)
+		frame, afterFrameSelector, err := h.stepIntoFrame(apiCtx, parsedSelector, frameNavIndex, iframeOpts)
 		if err != nil {
 			return nil, err
 		}
 
-		return frame.waitForSelector(afterFrameSelector, opts)
+		return frame.waitForSelectorWithContext(apiCtx, afterFrameSelector, opts)
 	}
 
 	// No frame navigation - proceed with normal waitForSelector logic
@@ -861,12 +861,16 @@ func (h *ElementHandle) Click(opts *ElementHandleClickOptions) error {
 
 // ContentFrame returns the frame that contains this element.
 func (h *ElementHandle) ContentFrame() (*Frame, error) {
+	return h.contentFrame(h.ctx)
+}
+
+func (h *ElementHandle) contentFrame(ctx context.Context) (*Frame, error) {
 	var (
 		node *cdp.Node
 		err  error
 	)
 	action := newCommand(dom.DescribeNode, dom.DescribeNodeParams{ObjectID: h.remoteObject.ObjectID})
-	result, err := action.Result(h.ctx, h.session)
+	result, err := action.Result(ctx, h.session)
 	node = result.Node
 	if err != nil {
 		return nil, fmt.Errorf("getting remote node %q: %w", h.remoteObject.ObjectID, err)
@@ -1610,7 +1614,7 @@ func (h *ElementHandle) evalWithScript(
 	ctx context.Context,
 	opts evalOptions, js string, args ...any,
 ) (any, error) {
-	script, err := h.execCtx.getInjectedScript(h.ctx)
+	script, err := h.execCtx.getInjectedScript(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getting injected script: %w", err)
 	}

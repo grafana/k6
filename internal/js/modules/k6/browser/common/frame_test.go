@@ -2,13 +2,17 @@ package common
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext/k6test"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/log"
 
+	"github.com/chromedp/cdproto"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/runtime"
 	"github.com/stretchr/testify/require"
 )
 
@@ -223,4 +227,163 @@ func TestIsQuotedText(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A JavaScript execution context can disappear while a document is being
+// obtained. The locator must continue to the new document, even if there
+// are more than 20 context replacements.
+func TestLocatorWaitForContextReplacements(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	logger := log.NewNullLogger()
+	fm := NewFrameManager(ctx, nil, nil, nil, logger)
+	frame := NewFrame(ctx, fm, nil, "42", logger)
+	terminalErr := errors.New("invalid selector")
+	const replacements = 25
+	contexts := make([]*executionContextTestStub, replacements+1)
+	for i := range contexts {
+		contexts[i] = &executionContextTestStub{}
+	}
+	for i := range contexts[:replacements] {
+		contexts[i].evalFn = func(context.Context, evalOptions, string, ...any) (any, error) {
+			go frame.setContext(mainWorld, contexts[i+1])
+			return nil, errors.New("Execution context was destroyed")
+		}
+	}
+	contexts[replacements].evalFn = func(context.Context, evalOptions, string, ...any) (any, error) {
+		return nil, terminalErr
+	}
+	frame.setContext(mainWorld, contexts[0])
+
+	locator := NewLocator(ctx, nil, "#ready", frame, logger)
+	err := locator.WaitFor(NewFrameWaitForSelectorOptions(4 * time.Second))
+	require.ErrorIs(t, err, terminalErr)
+}
+
+func TestLocatorWaitForContextTermination(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		setup func(context.CancelFunc, *Frame)
+		want  error
+	}{
+		{"timeout", func(context.CancelFunc, *Frame) {}, context.DeadlineExceeded},
+		{"cancel", func(cancel context.CancelFunc, _ *Frame) { cancel() }, context.Canceled},
+		{"detached", func(_ context.CancelFunc, f *Frame) { f.setDetached(true) }, ErrFrameDetached},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			logger := log.NewNullLogger()
+			fm := NewFrameManager(ctx, nil, nil, nil, logger)
+			frame := NewFrame(ctx, fm, nil, "42", logger)
+			tc.setup(cancel, frame)
+			locator := NewLocator(ctx, nil, "#ready", frame, logger)
+			require.ErrorIs(t, locator.WaitFor(NewFrameWaitForSelectorOptions(50*time.Millisecond)), tc.want)
+		})
+	}
+}
+
+func TestLocatorWaitForDoesNotRetrySameContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := log.NewNullLogger()
+	fm := NewFrameManager(ctx, nil, nil, nil, logger)
+	frame := NewFrame(ctx, fm, nil, "42", logger)
+	calls := 0
+	frame.setContext(mainWorld, &executionContextTestStub{
+		evalFn: func(context.Context, evalOptions, string, ...any) (any, error) {
+			calls++
+			return nil, errors.New("Cannot find context with specified id")
+		},
+	})
+	locator := NewLocator(ctx, nil, "#ready", frame, logger)
+	require.ErrorIs(t, locator.WaitFor(NewFrameWaitForSelectorOptions(50*time.Millisecond)), context.DeadlineExceeded)
+	require.Equal(t, 1, calls)
+}
+
+// selectorNavigationSession simulates successful document/script evaluation,
+// followed by an execution-context replacement while the selector is waiting.
+type selectorNavigationSession struct {
+	session
+	frame     *Frame
+	ctx       context.Context
+	logger    *log.Logger
+	current   runtime.ExecutionContextID
+	remaining int
+	waits     int
+	deadline  time.Time
+}
+
+func (s *selectorNavigationSession) Execute(ctx context.Context, method string, params, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return errors.New("selector command is missing its timeout")
+	}
+	if s.deadline.IsZero() {
+		s.deadline = deadline
+	}
+	if !s.deadline.Equal(deadline) {
+		return errors.New("selector timeout changed during navigation")
+	}
+	remote := result.(*runtime.EvaluateResult)
+	switch method {
+	case runtime.CommandEvaluate:
+		p := params.(*runtime.EvaluateParams)
+		if p.ContextID != s.current {
+			return fmt.Errorf("evaluating stale context %d", p.ContextID)
+		}
+		remote.Result = &runtime.RemoteObject{Type: runtime.RemoteObjectTypeObject, ObjectID: "script"}
+		if p.Expression == "document\n//# sourceURL="+evaluationScriptURL {
+			remote.Result.Subtype = runtime.RemoteObjectSubtypeNode
+			remote.Result.ObjectID = "document"
+		}
+	case runtime.CommandCallFunctionOn:
+		p := params.(*runtime.CallFunctionOnParams)
+		if p.ExecutionContextID != s.current {
+			return fmt.Errorf("waiting in stale context %d", p.ExecutionContextID)
+		}
+		s.waits++
+		if s.remaining > 0 {
+			s.remaining--
+			s.current++
+			s.frame.setContext(mainWorld, NewExecutionContext(s.ctx, s, s.frame, s.current, s.logger))
+			return &cdproto.Error{Code: devToolsServerErrorCode, Message: "Execution context was destroyed"}
+		}
+		remote.Result = &runtime.RemoteObject{
+			Type: runtime.RemoteObjectTypeObject, Subtype: runtime.RemoteObjectSubtypeNode, ObjectID: "ready",
+		}
+	default:
+		return fmt.Errorf("unexpected CDP method %s", method)
+	}
+	return nil
+}
+
+func TestLocatorWaitForAcrossCDPContextReplacements(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := log.NewNullLogger()
+	fm := NewFrameManager(ctx, nil, nil, nil, logger)
+	frame := NewFrame(ctx, fm, nil, "42", logger)
+	const replacements = 25
+	sess := &selectorNavigationSession{
+		session: &Session{id: "session"}, frame: frame, ctx: ctx,
+		logger: logger, current: 1, remaining: replacements,
+	}
+	frame.setContext(mainWorld, NewExecutionContext(ctx, sess, frame, sess.current, logger))
+
+	opts := NewFrameWaitForSelectorOptions(2 * time.Second)
+	locator := NewLocator(ctx, nil, "#ready", frame, logger)
+	require.NoError(t, locator.WaitFor(opts))
+	require.Equal(t, replacements+1, sess.waits)
+	require.Equal(t, 2*time.Second, opts.Timeout)
+	require.False(t, opts.Strict, "the locator must not mutate caller options")
 }

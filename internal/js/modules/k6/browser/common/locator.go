@@ -707,8 +707,9 @@ func (l *Locator) DispatchEvent(typ string, eventInit any, opts *FrameDispatchEv
 func (l *Locator) WaitFor(opts *FrameWaitForSelectorOptions) error {
 	l.log.Debugf("Locator:WaitFor", "fid:%s furl:%q sel:%q opts:%+v", l.frame.ID(), l.frame.URL(), l.selector, opts)
 
-	opts.Strict = true
-	_, err := l.frame.waitFor(l.selector, opts, 20)
+	optsCopy := *opts
+	optsCopy.Strict = true
+	_, err := l.frame.waitFor(l.ctx, l.selector, &optsCopy)
 	if err != nil {
 		return fmt.Errorf("waiting for %q: %w", l.selector, err)
 	}
