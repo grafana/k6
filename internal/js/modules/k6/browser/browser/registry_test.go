@@ -7,14 +7,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/grafana/sobek"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"go.k6.io/k6/v2/errext"
+	"go.k6.io/k6/v2/errext/exitcodes"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
+	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/k6ext/k6test"
 
 	k6event "go.k6.io/k6/v2/internal/event"
@@ -510,6 +514,63 @@ func TestParseTracesMetadata(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tc.expMetadata, metadata)
+		})
+	}
+}
+
+// TestAbortOnBuildFailureKeepsTheReason pins how a failed browser build is
+// attributed when it halts the test run. A browser that could not be reached
+// is a dependency failure; anything else keeps the previous behaviour of
+// looking like the script aborted itself.
+func TestAbortOnBuildFailureKeepsTheReason(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		err          error
+		wantReason   errext.AbortReason
+		wantExitCode exitcodes.ExitCode
+	}{
+		{
+			name: "unreachable remote browser",
+			err: errext.WithAbortReasonIfNone(
+				errors.New("connecting to browser: dial tcp 127.0.0.1:1: connection refused"),
+				errext.AbortedByDependency,
+			),
+			wantReason:   errext.AbortedByDependency,
+			wantExitCode: exitcodes.DependencyUnavailable,
+		},
+		{
+			name:         "any other build failure",
+			err:          errors.New("error parsing browser options: browser type option must be set"),
+			wantReason:   errext.AbortedByScriptAbort,
+			wantExitCode: exitcodes.ScriptAborted,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			vu := k6test.NewVU(t)
+			vu.ActivateVU()
+
+			abortOnBuildFailure(k6ext.WithVU(vu.Context(), vu), tt.err)
+
+			// The abort is delivered as a runtime interrupt, so it only
+			// surfaces the next time the VU's runtime runs anything.
+			_, err := vu.Runtime().RunString("1")
+			var interrupted *sobek.InterruptedError
+			require.ErrorAs(t, err, &interrupted)
+
+			abort, ok := interrupted.Value().(*errext.InterruptError)
+			require.Truef(t, ok, "want *errext.InterruptError; got %T", interrupted.Value())
+
+			assert.Equal(t, tt.wantReason, abort.AbortReason())
+			assert.Equal(t, tt.wantExitCode, abort.ExitCode())
+			// The error the user reads must not change.
+			assert.Contains(t, abort.Error(), "error building browser on IterStart")
+			assert.Contains(t, abort.Error(), tt.err.Error())
 		})
 	}
 }

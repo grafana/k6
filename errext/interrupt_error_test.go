@@ -26,7 +26,10 @@ func TestInterruptErrorDefaultsToScriptAbort(t *testing.T) {
 func TestInterruptErrorDependency(t *testing.T) {
 	t.Parallel()
 
-	err := NewDependencyInterrupt("the browser could not be reached")
+	err := &InterruptError{
+		Reason:    "the browser could not be reached",
+		AbortedBy: AbortedByDependency,
+	}
 
 	assert.Equal(t, AbortedByDependency, err.AbortReason())
 	assert.Equal(t, exitcodes.DependencyUnavailable, err.ExitCode())

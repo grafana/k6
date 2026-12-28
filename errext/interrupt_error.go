@@ -22,13 +22,6 @@ type InterruptError struct {
 	AbortedBy AbortReason
 }
 
-// NewDependencyInterrupt returns an InterruptError that halts the run because
-// something k6 depends on was unavailable. Use it where the failure is outside
-// the script's control and outside k6's: see AbortedByDependency.
-func NewDependencyInterrupt(reason string) *InterruptError {
-	return &InterruptError{Reason: reason, AbortedBy: AbortedByDependency}
-}
-
 var _ interface {
 	HasExitCode
 	HasAbortReason
