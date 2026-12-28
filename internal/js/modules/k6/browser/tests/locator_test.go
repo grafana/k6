@@ -2,6 +2,8 @@ package tests
 
 import (
 	"fmt"
+	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -2050,4 +2052,42 @@ func TestLocatorHasTextSpecialCharacters(t *testing.T) { //nolint:tparallel
 			require.NoError(t, err)
 		})
 	}
+}
+
+// Each intermediate document navigates away only after the locator starts
+// querying it. This forces the wait to span the entire chain without relying
+// on timing sleeps or network redirect timing.
+func TestLocatorWaitForAcrossNavigations(t *testing.T) {
+	t.Parallel()
+	const navigations = 25
+	tb := newTestBrowser(t, withHTTPServer())
+	tb.withHandler("/wait", func(w http.ResponseWriter, r *http.Request) {
+		step, err := strconv.Atoi(r.URL.Query().Get("step"))
+		if err != nil {
+			http.Error(w, "invalid step", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		if step == navigations {
+			_, err = fmt.Fprint(w, `<button id="ready">Ready</button>`)
+		} else {
+			_, err = fmt.Fprintf(w, `<script>
+				const query = document.querySelectorAll.bind(document);
+				let navigating = false;
+				document.querySelectorAll = function(selector) {
+				    const result = query(selector);
+				    if (selector === "#ready" && !navigating) {
+				        navigating = true;
+				        location.href = "/wait?step=%d";
+				    }
+				    return result;
+				};
+			</script>`, step+1)
+		}
+		assert.NoError(t, err)
+	})
+	p := tb.GotoNewPage(tb.url("/wait?step=0"))
+	opts := common.NewFrameWaitForSelectorOptions(common.DefaultTimeout)
+	require.NoError(t, p.Locator("#ready", nil).WaitFor(opts))
+	tb.AssertURL(p, tb.url(fmt.Sprintf("/wait?step=%d", navigations)))
 }
