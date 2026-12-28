@@ -381,10 +381,32 @@ func (fs *FrameSession) onEventBindingCalled(event *cdpruntime.EventBindingCalle
 		"sid:%v tid:%v name:%s payload:%s",
 		fs.session.ID(), fs.targetID, event.Name, event.Payload)
 
+	if event.Name != webVitalBinding {
+		return
+	}
+	if !fs.isMainFrame() || !fs.isMainFrameExecutionContext(event.ExecutionContextID) {
+		return
+	}
+
 	err := fs.parseAndEmitWebVitalMetric(event.Payload)
 	if err != nil {
 		fs.logger.Errorf("FrameSession:onEventBindingCalled", "failed to emit web vital metric: %v", err)
 	}
+}
+
+// isMainFrameExecutionContext reports whether execCtxID belongs to the page's
+// main frame. If the context ID is absent (for example zero-valued in unit tests
+// or already cleared), it returns true so main-frame metrics are not dropped;
+// web_vital_init.js also guards window !== window.top inside the page.
+func (fs *FrameSession) isMainFrameExecutionContext(execCtxID cdpruntime.ExecutionContextID) bool {
+	if execCtxID == 0 || fs.manager == nil {
+		return true
+	}
+	exc, err := fs.executionContextForID(execCtxID)
+	if err != nil || exc.frame == nil {
+		return true
+	}
+	return fs.isMainFrameID(cdp.FrameID(exc.frame.ID()))
 }
 
 func (fs *FrameSession) parseAndEmitWebVitalMetric(object string) error {

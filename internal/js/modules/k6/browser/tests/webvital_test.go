@@ -185,6 +185,77 @@ func TestWebVitalMetricPerPage(t *testing.T) {
 	}
 }
 
+// TestWebVitalMetricIgnoresFriendlyIframe asserts that a src-less ("friendly")
+// iframe written with document.open()/write() does not overwrite the parent
+// page's FCP/LCP web vital metrics with its own late-origin paint timings.
+func TestWebVitalMetricIgnoresFriendlyIframe(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("timeouts on windows")
+	}
+
+	var (
+		samples = make(chan k6metrics.SampleContainer, 1000)
+		browser = newTestBrowser(t, withFileServer(), withSamples(samples))
+		page    = browser.NewPage(nil)
+	)
+
+	opts := &common.FrameGotoOptions{
+		Timeout: common.DefaultTimeout,
+	}
+	targetURL := browser.staticURL("/web_vitals_friendly_iframe.html")
+	resp, err := page.Goto(targetURL, opts)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	// Wait past both the delayed main-frame paint (300ms) and the friendly
+	// iframe write (600ms), then measure the browser's main-frame FCP before
+	// navigating away to flush buffered web vitals.
+	page.WaitForTimeout(1000)
+	mainFCPVal, err := page.Evaluate(`() => {
+		const entry = performance.getEntriesByName("first-contentful-paint")[0];
+		return entry ? entry.startTime : -1;
+	}`, nil)
+	require.NoError(t, err)
+	mainFCP, ok := mainFCPVal.(float64)
+	require.True(t, ok, "expected float64 FCP value, got %T (%v)", mainFCPVal, mainFCPVal)
+	require.Greater(t, mainFCP, 0.0, "expected main-frame first-contentful-paint entry")
+
+	resp, err = page.Goto(browser.staticURL("/usual.html"), opts)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.NoError(t, page.Close())
+	close(samples)
+
+	got := make(map[string]float64)
+	for sc := range samples {
+		for _, s := range sc.GetSamples() {
+			url, ok := s.Tags.Get("url")
+			if !ok || !strings.Contains(url, "web_vitals_friendly_iframe.html") {
+				continue
+			}
+			got[s.Metric.Name] = s.Value
+		}
+	}
+
+	fcp, hasFCP := got["browser_web_vital_fcp"]
+	lcp, hasLCP := got["browser_web_vital_lcp"]
+	ttfb, hasTTFB := got["browser_web_vital_ttfb"]
+	require.True(t, hasTTFB, "expected browser_web_vital_ttfb sample")
+	require.True(t, hasFCP, "expected browser_web_vital_fcp sample")
+	require.True(t, hasLCP, "expected browser_web_vital_lcp sample")
+
+	// If the friendly iframe's web vitals leaked through, FCP/LCP would be ~0-50ms,
+	// well below the delayed main-frame FCP.
+	assert.GreaterOrEqual(t, fcp, mainFCP-1.0,
+		"FCP (%v) should reflect the main frame (%v), not the friendly iframe", fcp, mainFCP)
+	assert.GreaterOrEqual(t, lcp, fcp-1.0,
+		"LCP (%v) should not drop below main-frame FCP (%v)", lcp, fcp)
+	assert.GreaterOrEqual(t, lcp, ttfb,
+		"LCP (%v) should not drop below TTFB (%v)", lcp, ttfb)
+}
+
 func markExpectedWebVitalsFromSamples(samples <-chan k6metrics.SampleContainer, expected map[string]bool) {
 	for metric := range samples {
 		for _, s := range metric.GetSamples() {
