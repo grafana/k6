@@ -109,6 +109,7 @@ type Frame struct {
 
 	executionContextMu sync.RWMutex
 	executionContexts  map[executionWorld]frameExecutionContext
+	mainContextChanged chan struct{} // closed and replaced when the main context changes
 
 	loadingStartedTime time.Time
 
@@ -150,18 +151,19 @@ func NewFrame(
 	}
 
 	return &Frame{
-		BaseEventEmitter:  NewBaseEventEmitter(ctx),
-		ctx:               ctx,
-		page:              m.page,
-		manager:           m,
-		parentFrame:       parentFrame,
-		childFrames:       make(map[*Frame]bool),
-		id:                frameID,
-		lifecycleEvents:   make(map[LifecycleEvent]bool),
-		inflightRequests:  make(map[network.RequestID]bool),
-		executionContexts: make(map[executionWorld]frameExecutionContext),
-		currentDocument:   &DocumentInfo{},
-		log:               log,
+		BaseEventEmitter:   NewBaseEventEmitter(ctx),
+		ctx:                ctx,
+		page:               m.page,
+		manager:            m,
+		parentFrame:        parentFrame,
+		childFrames:        make(map[*Frame]bool),
+		id:                 frameID,
+		lifecycleEvents:    make(map[LifecycleEvent]bool),
+		inflightRequests:   make(map[network.RequestID]bool),
+		executionContexts:  make(map[executionWorld]frameExecutionContext),
+		mainContextChanged: make(chan struct{}),
+		currentDocument:    &DocumentInfo{},
+		log:                log,
 	}
 }
 
@@ -256,42 +258,32 @@ func (f *Frame) document() (*ElementHandle, error) {
 	}
 
 	f.waitForExecutionContext(mainWorld)
-
-	dh, err := f.newDocumentHandle()
-	if err != nil {
-		return nil, fmt.Errorf("getting new document handle: %w", err)
+	f.executionContextMu.RLock()
+	ec := f.executionContexts[mainWorld]
+	f.executionContextMu.RUnlock()
+	if ec == nil {
+		return nil, fmt.Errorf("execution context %q not found", mainWorld)
 	}
-
-	// each execution context switch modifies documentHandle.
-	// see: nullContext().
-	f.executionContextMu.Lock()
-	defer f.executionContextMu.Unlock()
-	f.documentHandle = dh
-
-	return dh, nil
+	return f.documentForContext(f.ctx, ec)
 }
 
 func (f *Frame) cachedDocumentHandle() (*ElementHandle, bool) {
-	// each execution context switch modifies documentHandle.
-	// see: nullContext().
 	f.executionContextMu.RLock()
 	defer f.executionContextMu.RUnlock()
-
 	return f.documentHandle, f.documentHandle != nil
 }
 
-func (f *Frame) newDocumentHandle() (*ElementHandle, error) {
-	result, err := f.evaluate(
-		f.ctx,
-		mainWorld,
-		evalOptions{
-			forceCallable: false,
-			returnByValue: false,
-		},
-		"document",
-	)
+func (f *Frame) documentForContext(ctx context.Context, ec frameExecutionContext) (*ElementHandle, error) {
+	if handle, ok := f.cachedDocumentHandle(); ok && handle.execCtx == ec {
+		return handle, nil
+	}
+
+	result, err := ec.eval(ctx, evalOptions{
+		forceCallable: false,
+		returnByValue: false,
+	}, "document")
 	if err != nil {
-		return nil, fmt.Errorf("getting document element handle: %w", err)
+		return nil, fmt.Errorf("getting new document handle: %w", err)
 	}
 	if result == nil {
 		return nil, fmt.Errorf("document element handle is nil")
@@ -301,6 +293,13 @@ func (f *Frame) newDocumentHandle() (*ElementHandle, error) {
 		return nil, fmt.Errorf("unexpected document handle type: %T", result)
 	}
 
+	// A navigation might have replaced ec while the document was being evaluated.
+	// Never publish a handle from that previous document as the current one.
+	f.executionContextMu.Lock()
+	if f.executionContexts[mainWorld] == ec && !f.IsDetached() {
+		f.documentHandle = dh
+	}
+	f.executionContextMu.Unlock()
 	return dh, nil
 }
 
@@ -337,6 +336,7 @@ func (f *Frame) nullContext(execCtxID runtime.ExecutionContextID) {
 	if ec := f.executionContexts[mainWorld]; ec != nil && ec.ID() == execCtxID {
 		f.executionContexts[mainWorld] = nil
 		f.documentHandle = nil
+		f.signalMainContextChanged()
 		return
 	}
 	if ec := f.executionContexts[utilityWorld]; ec != nil && ec.ID() == execCtxID {
@@ -446,6 +446,9 @@ func (f *Frame) setContext(world executionWorld, execCtx frameExecutionContext) 
 	}
 
 	f.executionContexts[world] = execCtx
+	if world == mainWorld {
+		f.signalMainContextChanged()
+	}
 	f.log.Debugf("Frame:setContext", "fid:%s furl:%q ectxid:%d world:%s, world set",
 		f.ID(), f.URL(), execCtx.ID(), world)
 }
@@ -475,6 +478,59 @@ func (f *Frame) waitForExecutionContext(world executionWorld) {
 	}
 }
 
+// signalMainContextChanged must be called with executionContextMu held.
+func (f *Frame) signalMainContextChanged() {
+	if f.mainContextChanged != nil {
+		close(f.mainContextChanged)
+	}
+	f.mainContextChanged = make(chan struct{})
+}
+
+// waitForMainContext waits for an available main context other than previous.
+// Taking the context and notification channel under the same lock prevents a
+// context replacement between the snapshot and the wait from being missed.
+func (f *Frame) waitForMainContext(ctx context.Context, previous frameExecutionContext) (frameExecutionContext, error) {
+	var closing, disconnected <-chan struct{}
+	if f.page != nil {
+		closing = f.page.closing
+		if f.page.session != nil {
+			disconnected = f.page.session.Done()
+		}
+	}
+	for {
+		f.executionContextMu.RLock()
+		ec := f.executionContexts[mainWorld]
+		changed := f.mainContextChanged
+		detached := f.IsDetached()
+		f.executionContextMu.RUnlock()
+
+		if detached {
+			return nil, ErrFrameDetached
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ContextErr(ctx)
+		case <-closing:
+			return nil, errors.New("page is closing")
+		case <-disconnected:
+			return nil, ErrChannelClosed
+		default:
+		}
+		if ec != nil && ec != previous {
+			return ec, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ContextErr(ctx)
+		case <-closing:
+			return nil, errors.New("page is closing")
+		case <-disconnected:
+			return nil, ErrChannelClosed
+		case <-changed:
+		}
+	}
+}
+
 func (f *Frame) waitForSelectorRetry(
 	selector string, opts *FrameWaitForSelectorOptions, retry int,
 ) (h *ElementHandle, err error) {
@@ -490,13 +546,18 @@ func (f *Frame) waitForSelectorRetry(
 // waitForSelector will wait for the given selector to reach a defined state in
 // opts.
 //
-// It will auto retry on certain errors until the retryCount is below 0. The
-// retry workaround is needed since the underlying DOM can change when the
-// wait action is performed during a navigation.
+// If the document is replaced during a navigation, the wait continues in the
+// new document.
 func (f *Frame) waitForSelector(selector string, opts *FrameWaitForSelectorOptions) (*ElementHandle, error) {
+	return f.waitForSelectorWithContext(f.ctx, selector, opts)
+}
+
+func (f *Frame) waitForSelectorWithContext(
+	ctx context.Context, selector string, opts *FrameWaitForSelectorOptions,
+) (*ElementHandle, error) {
 	f.log.Debugf("Frame:waitForSelector", "fid:%s furl:%q sel:%q", f.ID(), f.URL(), selector)
 
-	handle, err := f.waitFor(selector, opts, 20)
+	handle, err := f.waitFor(ctx, selector, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -540,41 +601,61 @@ func (f *Frame) waitForSelector(selector string, opts *FrameWaitForSelectorOptio
 	return adopted, nil
 }
 
+func isNavigationContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "Inspected target navigated or closed") ||
+		strings.Contains(message, "Cannot find context with specified id") ||
+		strings.Contains(message, "Execution context was destroyed")
+}
+
 func (f *Frame) waitFor(
-	selector string, opts *FrameWaitForSelectorOptions, retryCount int,
-) (_ *ElementHandle, rerr error) {
+	ctx context.Context, selector string, opts *FrameWaitForSelectorOptions,
+) (*ElementHandle, error) {
 	f.log.Debugf("Frame:waitFor", "fid:%s furl:%q sel:%q", f.ID(), f.URL(), selector)
 
-	retryCount--
-	if retryCount < 0 {
-		return nil, errors.New("waitFor retry threshold reached")
+	// One timeout covers obtaining the document and navigating to subsequent
+	// documents, not a fresh timeout for every execution context.
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
 	}
 
-	document, err := f.document()
-	if err != nil {
-		if strings.Contains(err.Error(), "Cannot find context with specified id") {
-			return f.waitFor(selector, opts, retryCount)
+	var previous frameExecutionContext
+	for {
+		ec, err := f.waitForMainContext(ctx, previous)
+		if err != nil {
+			return nil, &k6ext.UserFriendlyError{Err: err, Timeout: opts.Timeout}
 		}
-		return nil, err
-	}
 
-	handle, err := document.waitForSelector(f.ctx, selector, opts)
-	if err != nil {
-		if strings.Contains(err.Error(), "Inspected target navigated or closed") {
-			return f.waitFor(selector, opts, retryCount)
+		document, err := f.documentForContext(ctx, ec)
+		if err == nil {
+			attemptOpts := *opts
+			if deadline, ok := ctx.Deadline(); ok && attemptOpts.Timeout > 0 {
+				attemptOpts.Timeout = time.Until(deadline)
+			}
+			if ctx.Err() != nil {
+				return nil, &k6ext.UserFriendlyError{Err: ContextErr(ctx), Timeout: opts.Timeout}
+			}
+			var handle *ElementHandle
+			handle, err = document.waitForSelector(ctx, selector, &attemptOpts)
+			if err == nil {
+				return handle, nil
+			}
 		}
-		if strings.Contains(err.Error(), "Cannot find context with specified id") {
-			return f.waitFor(selector, opts, retryCount)
+		if ctx.Err() != nil {
+			return nil, &k6ext.UserFriendlyError{Err: ContextErr(ctx), Timeout: opts.Timeout}
 		}
-		if strings.Contains(err.Error(), "Execution context was destroyed") {
-			return f.waitFor(selector, opts, retryCount)
+		if !isNavigationContextError(err) {
+			return nil, err
 		}
-		if strings.Contains(err.Error(), "visible") {
-			return f.waitFor(selector, opts, retryCount)
-		}
+		// Retrying against the same invalidated execution context cannot succeed.
+		// Wait for Chromium to install the next one (or for the wait to end).
+		previous = ec
 	}
-
-	return handle, err
 }
 
 func (f *Frame) boundingBox(selector string, opts *FrameBaseOptions) (*Rect, error) {
@@ -1409,9 +1490,13 @@ func (f *Frame) IsDetached() bool {
 // setDetached sets the frame detachment.
 func (f *Frame) setDetached(detached bool) {
 	f.propertiesMu.Lock()
-	defer f.propertiesMu.Unlock()
-
 	f.detached = detached
+	f.propertiesMu.Unlock()
+
+	// Wake any waiters if the frame has been removed.
+	f.executionContextMu.Lock()
+	f.signalMainContextChanged()
+	f.executionContextMu.Unlock()
 }
 
 // IsEditable returns true if the first element that matches the selector
