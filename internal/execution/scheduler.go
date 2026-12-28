@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -279,30 +280,41 @@ func (e *Scheduler) initVUsAndExecutors(ctx context.Context, samplesOut chan<- m
 	)
 
 	var initErr error
-	for range vusToInitialize {
+	// Each planned VU has one result, including those skipped by the dispatcher.
+	// Cancellation must not count as a result while workers can still log or register VUs.
+	ctxDone := ctx.Done()
+	for remaining := vusToInitialize; remaining > 0; {
 		var err error
 		select {
 		case err = <-doneInits:
+			remaining--
 			if err == nil {
 				atomic.AddUint64(initializedVUs, 1)
 			}
-		case <-ctx.Done():
+		case <-ctxDone:
 			err = lib.ContextErr(ctx)
 		}
 
 		if err == nil || initErr != nil {
-			// No error or a previous init error was already saved and we are
-			// just waiting for VUs to finish aborting
 			continue
 		}
 
+		// A worker may return ctx.Err() before we observe cancellation ourselves.
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, cause) {
+			err = fmt.Errorf("%w: %w", err, cause)
+		}
 		logger.WithError(err).Debug("VU initialization returned with an error, aborting...")
 		initErr = err
 		cancel(initErr)
+		ctxDone = nil
 	}
 
 	if initErr != nil {
 		return initErr
+	}
+	// The last successful result and cancellation may have been ready together.
+	if err := lib.ContextErr(ctx); err != nil {
+		return err
 	}
 
 	e.state.SetInitVUFunc(func(ctx context.Context, logger *logrus.Entry) (lib.InitializedVU, error) {
