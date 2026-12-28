@@ -71,6 +71,11 @@ const (
 	// to upload screenshots to a remote location instead of saving
 	// to the local disk.
 	ScreenshotsOutput = "K6_BROWSER_SCREENSHOTS_OUTPUT"
+
+	// ScreenshotsDir can be used to configure the browser module to save
+	// screenshots into a folder per test run inside this directory, listed
+	// in a manifest file, instead of at the path given by the script.
+	ScreenshotsDir = "K6_BROWSER_SCREENSHOTS_DIR"
 )
 
 // Infrastructural.

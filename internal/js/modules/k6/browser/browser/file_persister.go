@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/sirupsen/logrus"
+
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/storage"
 )
@@ -16,12 +18,20 @@ type presignedURLConfig struct {
 	basePath  string
 }
 
-// newScreenshotPersister will return either a persister that persists file to the local
-// disk or uploads the files to a remote location. This decision depends on whether
-// the K6_BROWSER_SCREENSHOTS_OUTPUT env var is setup with the correct configs.
-func newScreenshotPersister(envLookup env.LookupFunc) (filePersister, error) {
-	envVar, ok := envLookup(env.ScreenshotsOutput)
-	if !ok || envVar == "" {
+// newScreenshotPersister will return a persister that persists files to the local
+// disk, saves them into a folder per run with a manifest, or uploads them to a remote
+// location. This decision depends on whether the K6_BROWSER_SCREENSHOTS_DIR or
+// K6_BROWSER_SCREENSHOTS_OUTPUT env var is set.
+func newScreenshotPersister(envLookup env.LookupFunc, logger logrus.FieldLogger) (filePersister, error) {
+	dir, _ := envLookup(env.ScreenshotsDir)
+	envVar, _ := envLookup(env.ScreenshotsOutput)
+
+	switch {
+	case dir != "" && envVar != "":
+		return nil, fmt.Errorf("%s and %s can't both be set", env.ScreenshotsDir, env.ScreenshotsOutput)
+	case dir != "":
+		return storage.NewSpoolFilePersister(dir, logger), nil
+	case envVar == "":
 		return &storage.LocalFilePersister{}, nil
 	}
 
