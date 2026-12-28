@@ -64,6 +64,28 @@ func TestExtendedTrendSinkMapPrompb(t *testing.T) {
 	assertTimeSeriesEqual(t, expected, ts)
 }
 
+func TestExtendedTrendSinkTimeCount(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	r := metrics.NewRegistry()
+	metric := r.MustNewMetric("duration", metrics.Trend, metrics.Time)
+	series := metrics.TimeSeries{Metric: metric, Tags: r.RootTagSet()}
+	resolver, err := metrics.GetResolversForTrendColumns([]string{"avg", "count"})
+	require.NoError(t, err)
+	sink, err := newExtendedTrendSink(resolver)
+	require.NoError(t, err)
+	sink.Add(metrics.Sample{TimeSeries: series, Value: 100})
+	sink.Add(metrics.Sample{TimeSeries: series, Value: 300})
+
+	got := sink.MapPrompb(series, now)
+	sortByNameLabel(got)
+	assertTimeSeriesEqual(t, []*prompb.TimeSeries{
+		buildTimeSeries("k6_duration_avg", 0.2, now),
+		buildTimeSeries("k6_duration_count", 2, now),
+	}, got)
+}
+
 func TestTrendAsGaugesFindIxName(t *testing.T) {
 	t.Parallel()
 
