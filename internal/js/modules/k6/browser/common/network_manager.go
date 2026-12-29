@@ -403,6 +403,8 @@ func (m *NetworkManager) handleRequestRedirect(
 	req *Request, redirectResponse *network.Response, hasExtraInfo bool, timestamp cdp.MonotonicTime,
 ) {
 	resp := NewHTTPResponse(m.ctx, req, redirectResponse, timestamp)
+	// A redirect has no separate loadingFinished event.
+	resp.finishedAt = resp.timestamp
 	m.extraInfoTracker.processResponse(req.requestID, resp, hasExtraInfo)
 	req.responseMu.Lock()
 	req.response = resp
@@ -514,7 +516,7 @@ func (m *NetworkManager) onLoadingFailed(event *network.EventLoadingFailed) {
 	}
 
 	req.setErrorText(event.ErrorText)
-	req.responseEndTiming = float64(protocolTime(float64(event.Timestamp)).Unix()-req.timestamp.Unix()) * 1000
+	req.setResponseEnd(event.Timestamp)
 	m.eventInterceptor.onRequestFailed(req)
 	m.deleteRequestByID(event.RequestID)
 	m.extraInfoTracker.loadingFailed(event.RequestID)
@@ -529,7 +531,7 @@ func (m *NetworkManager) onLoadingFinished(event *network.EventLoadingFinished) 
 		return
 	}
 
-	req.responseEndTiming = float64(protocolTime(float64(event.Timestamp)).Unix()-req.timestamp.Unix()) * 1000
+	req.setResponseEnd(event.Timestamp)
 	m.deleteRequestByID(event.RequestID)
 	m.extraInfoTracker.loadingFinished(event.RequestID)
 	req.resolveRawHeaders()

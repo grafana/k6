@@ -72,7 +72,7 @@ type RequestFailure struct {
 type Request struct {
 	ctx           context.Context
 	frame         *Frame
-	responseMu    sync.RWMutex
+	responseMu    sync.RWMutex // guards response, response.finishedAt and fromMemoryCache
 	response      *Response
 	redirectChain []*Request
 	requestID     network.RequestID
@@ -113,12 +113,11 @@ type Request struct {
 	// need to calculate the timestamp with the monotonic difference.
 	//
 	// See issue #533 for more details.
-	offset            time.Duration
-	timestamp         time.Time
-	wallTime          time.Time
-	responseEndTiming float64
-	tagsAndMeta       k6metrics.TagsAndMeta
-	networkOperation  *networkOperationContext
+	offset           time.Duration
+	timestamp        time.Time
+	wallTime         time.Time
+	tagsAndMeta      k6metrics.TagsAndMeta
+	networkOperation *networkOperationContext
 }
 
 // NewRequestParams are input parameters for NewRequest.
@@ -325,7 +324,9 @@ func (r *Request) Failure() *RequestFailure {
 }
 
 func (r *Request) setLoadedFromCache(fromMemoryCache bool) {
+	r.responseMu.Lock()
 	r.fromMemoryCache = fromMemoryCache
+	r.responseMu.Unlock()
 }
 
 // AllHeaders returns all the request headers.
@@ -474,25 +475,57 @@ type resourceTiming struct {
 	ResponseEnd           float64 `js:"responseEnd"`
 }
 
-// Timing returns the request timing information.
+func (r *Request) setResponseEnd(timestamp cdp.MonotonicTime) {
+	r.responseMu.Lock()
+	if r.response != nil {
+		r.response.finishedAt = protocolTime(float64(timestamp))
+	}
+	r.responseMu.Unlock()
+}
+
+// Timing returns a snapshot of the request timing. A request handler can run
+// before the response arrives, so unavailable phases are reported as -1.
 func (r *Request) Timing() *resourceTiming {
+	r.responseMu.RLock()
+	defer r.responseMu.RUnlock()
+
+	result := &resourceTiming{
+		StartTime:             float64(r.wallTime.UnixNano()) / float64(time.Millisecond),
+		DomainLookupStart:     -1,
+		DomainLookupEnd:       -1,
+		ConnectStart:          -1,
+		SecureConnectionStart: -1,
+		ConnectEnd:            -1,
+		RequestStart:          -1,
+		ResponseStart:         -1,
+		ResponseEnd:           -1,
+	}
 	if r.response == nil {
-		return nil
+		return result
 	}
 
-	timing := r.response.timing
-
-	return &resourceTiming{
-		StartTime:             (timing.RequestTime - float64(r.timestamp.Unix()) + float64(r.wallTime.Unix())) * 1000,
-		DomainLookupStart:     timing.DNSStart,
-		DomainLookupEnd:       timing.DNSEnd,
-		ConnectStart:          timing.ConnectStart,
-		SecureConnectionStart: timing.SslStart,
-		ConnectEnd:            timing.ConnectEnd,
-		RequestStart:          timing.SendStart,
-		ResponseStart:         timing.ReceiveHeadersEnd,
-		ResponseEnd:           r.responseEndTiming,
+	// Memory cache hits repeat the original request's timing. Disk cache
+	// hits can still have valid phases relative to their own RequestTime.
+	if timing := r.response.timing; timing != nil && !r.fromMemoryCache {
+		start := protocolTime(timing.RequestTime).Add(r.offset)
+		result.StartTime = float64(start.UnixNano()) / float64(time.Millisecond)
+		result.DomainLookupStart = timing.DNSStart
+		result.DomainLookupEnd = timing.DNSEnd
+		result.ConnectStart = timing.ConnectStart
+		result.SecureConnectionStart = timing.SslStart
+		result.ConnectEnd = timing.ConnectEnd
+		result.RequestStart = timing.SendStart
+		result.ResponseStart = timing.ReceiveHeadersEnd
 	}
+	if end := r.response.finishedAt; !end.IsZero() {
+		// Like Playwright, measure completion from requestWillBeSent and
+		// keep it at or after the first byte, even when CDP clocks differ.
+		result.ResponseEnd = max(result.ResponseStart, k6metrics.D(end.Sub(r.timestamp)))
+		if result.ResponseStart == -1 {
+			result.ResponseStart = result.ResponseEnd
+		}
+	}
+	return result
 }
 
 // URL returns the request URL.
@@ -549,6 +582,7 @@ type Response struct {
 	fromPrefetchCache bool
 	timestamp         time.Time
 	wallTime          time.Time
+	finishedAt        time.Time
 	timing            *network.ResourceTiming
 	vu                k6modules.VU
 
