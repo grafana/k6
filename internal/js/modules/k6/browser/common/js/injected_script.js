@@ -2264,6 +2264,18 @@ function cssEscapeCharacter(s, i) {
 var kListInteractiveRoles = ["button", "checkbox", "combobox", "gridcell", "link", "listbox", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "searchbox", "slider", "spinbutton", "switch", "tab", "textbox", "treeitem"];
 var kListContentRoles = ["alert", "alertdialog", "cell", "dialog", "heading", "listitem", "paragraph", "status"];
 var kListCheckedRoles = ["checkbox", "menuitemcheckbox", "menuitemradio", "radio", "switch"];
+var kListTextLength = 200;
+
+// hasOwnText reports whether element has text of its own, rather than only in
+// its child elements, with at least one letter or digit.
+function hasOwnText(element) {
+  let text = "";
+  for (const node of element.childNodes) {
+    if (node.nodeType === Node.TEXT_NODE)
+      text += node.nodeValue;
+  }
+  return /[\p{L}\p{N}]/u.test(text);
+}
 
 function listSelectorsKind(element) {
   if (!isVisible(element))
@@ -2274,15 +2286,19 @@ function listSelectorsKind(element) {
     return "interactive";
   if (element.getAttribute(kTestIdAttributeName) || kListContentRoles.includes(role) || (role === "img" && !!getElementAccessibleName(element, false)))
     return "content";
+  // A label that isn't linked to a control is the only place its text shows up.
+  if (element.nodeName === "LABEL" && !element.control)
+    return "content";
   return null;
 }
 
 function isListedInteractive(element, role, style) {
   if (kListInteractiveRoles.includes(role) || element.matches("input,select,textarea,button,a[href],summary"))
     return true;
-  // A label is listed through the control that it labels.
+  // A label is listed through the control that it labels, unless that control
+  // is hidden, as in a custom-styled checkbox: then users click the label.
   if (element.nodeName === "LABEL")
-    return false;
+    return !!element.control && !isVisible(element.control);
   const parent = parentElementOrShadowHost(element);
   // Only the root of an editable region, not every element inside it.
   if (element.isContentEditable)
@@ -3328,9 +3344,9 @@ class InjectedScript {
   }
 
   // listSelectors returns an entry for each element under root of the given
-  // kind ("interactive", "content" or "all"), in document order. A visible
-  // iframe gets a frameSelector() marker instead, where its entries go. Under
-  // an element, selectors are relative to that element.
+  // kind ("interactive", "content", "text" or "all"), in document order. A
+  // visible iframe gets a frameSelector() marker instead, where its entries
+  // go. Under an element, selectors are relative to that element.
   listSelectors(root, kind) {
     // One cache for the whole listing: the DOM can't change during this call.
     const cache = newSelectorCache();
@@ -3346,6 +3362,31 @@ class InjectedScript {
     };
     collect(root);
 
+    // With kind "text", list visible text that no listed element contains,
+    // such as a toast or a badge.
+    const kinds = new k6BrowserNative.Map();
+    const withText = (element) => {
+      if (kinds.has(element))
+        return kinds.get(element);
+      let elementKind = listSelectorsKind(element);
+      // A linked label's text is already its control's name; it isn't listed,
+      // but it covers the text inside it.
+      if (!elementKind && element.nodeName === "LABEL" && element.control)
+        elementKind = "label";
+      else if (!elementKind && hasOwnText(element) && isVisible(element)) {
+        elementKind = "text";
+        for (let p = parentElementOrShadowHost(element); p && p !== root; p = parentElementOrShadowHost(p)) {
+          if (withText(p)) {
+            elementKind = null;
+            break;
+          }
+        }
+      }
+      kinds.set(element, elementKind);
+      return elementKind;
+    };
+    const kindOf = kind === "text" ? withText : listSelectorsKind;
+
     const entries = [];
     const seen = new k6BrowserNative.Set();
     this._evaluator.begin();
@@ -3356,7 +3397,7 @@ class InjectedScript {
           entries.push(this.frameSelector(element, options));
           continue;
         }
-        const elementKind = listSelectorsKind(element);
+        const elementKind = kindOf(element);
         if (!elementKind || kind !== "all" && kind !== elementKind)
           continue;
         // The generator may pick an ancestor, e.g. the button around a span.
@@ -3364,20 +3405,25 @@ class InjectedScript {
         if (!Array.isArray(matches) || matches.length !== 1 || seen.has(matches[0]))
           continue;
         const target = matches[0];
-        const targetKind = target === element ? elementKind : listSelectorsKind(target);
+        const targetKind = target === element ? elementKind : kindOf(target);
         if (!targetKind || kind !== "all" && kind !== targetKind)
           continue;
         seen.add(target);
         const role = getAriaRole(target) || "";
-        const entry = {
-          kind: targetKind,
-          role,
-          name: getElementAccessibleName(target, false),
-          locator: selectorToLocatorCode(selector),
-          selector,
-        };
+        const entry = { kind: targetKind, role, name: getElementAccessibleName(target, false) };
+        // Without a name, the visible text is what tells the reader what the element is.
+        if (!entry.name) {
+          const text = elementText(this._evaluator._cacheText, target).normalized;
+          if (text)
+            entry.text = text.length <= kListTextLength ? text : (trimWordBoundary(text, kListTextLength) || text.substring(0, kListTextLength)) + "…";
+        }
         if (kListCheckedRoles.includes(role))
           entry.checked = getAriaChecked(target);
+        const placeholder = (target.getAttribute("placeholder") || "").trim();
+        if (placeholder)
+          entry.placeholder = placeholder;
+        entry.locator = selectorToLocatorCode(selector);
+        entry.selector = selector;
         entries.push(entry);
       }
     } finally {
