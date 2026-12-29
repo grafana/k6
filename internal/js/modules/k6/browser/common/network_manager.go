@@ -369,7 +369,7 @@ func (m *NetworkManager) emitResponseMetrics(resp *Response, req *Request, encod
 		Samples: samples,
 	})
 
-	if resp != nil && resp.timing != nil {
+	if resp != nil {
 		pushIfNotDone(m.vu.Context(), m.logger, state.Samples, k6metrics.ConnectedSamples{
 			Samples: []k6metrics.Sample{
 				{
