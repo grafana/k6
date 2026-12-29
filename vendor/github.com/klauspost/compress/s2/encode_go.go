@@ -48,6 +48,9 @@ func encodeBlockBetter(dst, src []byte) (d int) {
 //
 //	len(dst) >= MaxEncodedLen(len(src))
 func encodeBlockBetterSnappy(dst, src []byte) (d int) {
+	if len(src) <= betterSnappySmallBlockSize {
+		return encodeBlockBetterSnappyGoSmall(dst, src)
+	}
 	if len(src) <= 64<<10 {
 		return encodeBlockBetterSnappyGo64K(dst, src)
 	}

@@ -11,6 +11,10 @@
 // Decoding is compatible with Snappy compressed content,
 // but content compressed with S2 cannot be decompressed by Snappy.
 //
+// S2 is superseded by github.com/minio/minlz, which also decodes S2 and Snappy content.
+// Functions that produce non-Snappy output and the LZ4 converters are deprecated;
+// Snappy compatible compression and all decompression are not.
+//
 // For more information on Snappy/S2 differences see README in: https://github.com/klauspost/compress/tree/master/s2
 //
 // There are actually two S2 formats: block and stream. They are related,
@@ -35,7 +39,6 @@
 package s2
 
 import (
-	"bytes"
 	"hash/crc32"
 
 	"github.com/klauspost/compress/internal/race"
@@ -143,9 +146,3 @@ func literalExtraSize(n int64) int64 {
 		return 5
 	}
 }
-
-type byter interface {
-	Bytes() []byte
-}
-
-var _ byter = &bytes.Buffer{}
