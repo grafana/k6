@@ -117,3 +117,69 @@ func TestGetRandomValuesRejectsBadInput(t *testing.T) {
 		})
 	}
 }
+
+// TestGetRandomValuesFillsEveryBit asserts that each element of a 16- or 32-bit
+// array carries as many random bits as it has room for, instead of only the
+// eight bits of its lowest byte.
+//
+// See https://github.com/grafana/k6/issues/6318
+func TestGetRandomValuesFillsEveryBit(t *testing.T) {
+	t.Parallel()
+
+	// Reading 256 elements makes a pass where every element of a wider type
+	// happens to land in [0, 255] impossible in practice: for 16-bit elements
+	// that run has a probability of 2**-2048.
+	const script = `
+		(function () {
+			const a = new %s(256);
+			crypto.getRandomValues(a);
+			return { min: Math.min(...a), max: Math.max(...a) };
+		})()
+	`
+
+	testCases := []struct {
+		arrayType string
+		// low and high bound the element type, as a script sees its values.
+		low, high float64
+		// wantAboveAByte holds for element types with room for more than eight
+		// bits, where values confined to [0, 255] mean the rest of each
+		// element was left as zero.
+		wantAboveAByte bool
+		// wantNegative holds for the signed types, which take their share of
+		// negative values once every bit is random.
+		wantNegative bool
+	}{
+		{arrayType: "Int8Array", low: -128, high: 127, wantNegative: true},
+		{arrayType: "Uint8Array", low: 0, high: 255},
+		{arrayType: "Uint8ClampedArray", low: 0, high: 255},
+		{arrayType: "Int16Array", low: -32768, high: 32767, wantAboveAByte: true, wantNegative: true},
+		{arrayType: "Uint16Array", low: 0, high: 65535, wantAboveAByte: true},
+		{arrayType: "Int32Array", low: -2147483648, high: 2147483647, wantAboveAByte: true, wantNegative: true},
+		{arrayType: "Uint32Array", low: 0, high: 4294967295, wantAboveAByte: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.arrayType, func(t *testing.T) {
+			t.Parallel()
+
+			rt := modulestest.NewRuntime(t)
+
+			got, err := rt.VU.Runtime().RunString(fmt.Sprintf(script, tc.arrayType))
+			require.NoError(t, err)
+
+			result := got.ToObject(rt.VU.Runtime())
+			minimum := result.Get("min").ToFloat()
+			maximum := result.Get("max").ToFloat()
+
+			assert.GreaterOrEqual(t, minimum, tc.low, "a value underflowed the element type")
+			assert.LessOrEqual(t, maximum, tc.high, "a value overflowed the element type")
+
+			if tc.wantAboveAByte {
+				assert.Greater(t, maximum, float64(255), "every element stayed within one byte")
+			}
+			if tc.wantNegative {
+				assert.Less(t, minimum, float64(0), "no element was negative")
+			}
+		})
+	}
+}
