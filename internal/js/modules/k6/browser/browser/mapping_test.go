@@ -629,6 +629,7 @@ type consoleMessageAPI interface {
 
 // metricEventAPI is the interface of a metric event.
 type metricEventAPI interface {
+	URL() string
 	Tag(rm common.RegExMatcher, patterns common.TagMatches) error
 }
 

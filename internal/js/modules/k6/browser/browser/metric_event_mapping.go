@@ -12,6 +12,7 @@ func mapMetricEvent(vu moduleVU, event common.PageEvent) mapping {
 	em := event.Metric
 
 	return finishMapping(mapping{
+		"url": em.URL(),
 		"tag": passiveCall(func(urls common.TagMatches) error {
 			callback := func(pattern, url string) (bool, error) {
 				matched, err := rt.RunString(pattern + `.test('` + url + `')`)
