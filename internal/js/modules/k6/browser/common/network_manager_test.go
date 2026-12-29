@@ -691,3 +691,36 @@ func TestCredentials_IsEmpty(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserHTTPReqFailedWithoutTiming(t *testing.T) {
+	t.Parallel()
+
+	vu := k6test.NewVU(t)
+	vu.ActivateVU()
+	k6m := k6ext.RegisterCustomMetrics(k6metrics.NewRegistry())
+	nm := &NetworkManager{
+		vu:               vu,
+		logger:           log.NewNullLogger(),
+		customMetrics:    k6m,
+		eventInterceptor: &EventInterceptorMock{},
+	}
+	req, err := NewRequest(vu.Context(), nm.logger, NewRequestParams{
+		event: &network.EventRequestWillBeSent{
+			Request: &network.Request{URL: "https://example.test/"},
+		},
+	})
+	require.NoError(t, err)
+
+	var failures []float64
+	nm.emitResponseMetrics(nil, req, 0)
+	for _, status := range []int64{403, 200} {
+		resp := NewHTTPResponse(vu.Context(), req, &network.Response{URL: req.URL(), Status: status}, 0)
+		nm.emitResponseMetrics(resp, req, 0)
+	}
+	vu.AssertSamples(func(s k6metrics.Sample) {
+		if s.Metric == k6m.BrowserHTTPReqFailed {
+			failures = append(failures, s.Value)
+		}
+	})
+	assert.Equal(t, []float64{1, 0}, failures)
+}
