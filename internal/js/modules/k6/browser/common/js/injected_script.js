@@ -1965,10 +1965,14 @@ function buildNoTextCandidates(injectedScript, element, options) {
   candidates.push({ engine: "css", selector: escapeNodeName(element), score: kCSSTagNameScore });
 
   if (element.nodeName === "IFRAME" || element.nodeName === "FRAME") {
-    for (const attribute of ["name", "title"]) {
-      if (element.getAttribute(attribute))
-        candidates.push({ engine: "css", selector: `${escapeNodeName(element)}[${attribute}=${quoteCSSAttributeValue(element.getAttribute(attribute))}]`, score: kIframeByAttributeScore });
-    }
+    // Unlike Playwright, prefer the title to the name, and skip names that look
+    // generated, such as "__privateFrame5": they can change between loads.
+    const title = element.getAttribute("title");
+    if (title)
+      candidates.push({ engine: "css", selector: `${escapeNodeName(element)}[title=${quoteCSSAttributeValue(title)}]`, score: kIframeByAttributeScore });
+    const name = element.getAttribute("name");
+    if (name && !/\d$/.test(name) && !isGuidLike(name))
+      candidates.push({ engine: "css", selector: `${escapeNodeName(element)}[name=${quoteCSSAttributeValue(name)}]`, score: kIframeByAttributeScore + 1 });
     if (element.getAttribute(kTestIdAttributeName))
       candidates.push({ engine: "css", selector: `[${kTestIdAttributeName}=${quoteCSSAttributeValue(element.getAttribute(kTestIdAttributeName))}]`, score: kTestIdScore });
     penalizeScoreForLength([candidates]);
@@ -2296,12 +2300,30 @@ function isListedInteractive(element, role, style) {
 function selectorToLocatorCode(selector) {
   const fallback = `page.locator(${escapeWithQuotes(selector)})`;
   let code = "page";
+  let last;
+  // After entering an iframe there's a FrameLocator, which only has getBy*,
+  // locator() and frameLocator().
+  let inFrame = false;
   try {
     for (const part of parseSelector(selector).parts) {
+      if (part.name === "internal:control" && part.body === "enter-frame") {
+        if (!last || inFrame)
+          return fallback;
+        if (last.part.name === "css")
+          code = code.substring(0, code.length - last.code.length) + `.frameLocator(${escapeWithQuotes(last.part.body)})`;
+        else
+          code += ".contentFrame()";
+        inFrame = true;
+        continue;
+      }
+      if (inFrame && (part.name === "nth" || part.name === "internal:has-text"))
+        return fallback;
       const next = locatorCodeForPart(part);
       if (next === undefined)
         return fallback;
       code += next;
+      last = { part, code: next };
+      inFrame = false;
     }
   } catch (e) {
     return fallback;
@@ -3292,9 +3314,27 @@ class InjectedScript {
     return elements.length;
   }
 
+  // frameSelector returns the selector of an iframe element, and the
+  // frameLocator() code that enters the iframe.
+  frameSelector(element, options = {}) {
+    const { selector } = generateSelector(this, element, options);
+    return { frameSelector: selector, frameLocator: `.frameLocator(${escapeWithQuotes(selector)})` };
+  }
+
+  // locatorCode returns the k6 locator code for a selector, such as
+  // page.getByRole('dialog').
+  locatorCode(selector) {
+    return selectorToLocatorCode(selector);
+  }
+
   // listSelectors returns an entry for each element under root of the given
-  // kind ("interactive", "content" or "all"), in document order.
+  // kind ("interactive", "content" or "all"), in document order. A visible
+  // iframe gets a frameSelector() marker instead, where its entries go. Under
+  // an element, selectors are relative to that element.
   listSelectors(root, kind) {
+    // One cache for the whole listing: the DOM can't change during this call.
+    const cache = newSelectorCache();
+    const options = root.nodeType === Node.DOCUMENT_NODE ? { cache } : { root, cache };
     const elements = [];
     const collect = (node) => {
       for (const child of node.children) {
@@ -3308,17 +3348,19 @@ class InjectedScript {
 
     const entries = [];
     const seen = new k6BrowserNative.Set();
-    // One cache for the whole listing: the DOM can't change during this call.
-    const cache = newSelectorCache();
     this._evaluator.begin();
     beginAriaCaches();
     try {
       for (const element of elements) {
+        if ((element.nodeName === "IFRAME" || element.nodeName === "FRAME") && isVisible(element)) {
+          entries.push(this.frameSelector(element, options));
+          continue;
+        }
         const elementKind = listSelectorsKind(element);
         if (!elementKind || kind !== "all" && kind !== elementKind)
           continue;
         // The generator may pick an ancestor, e.g. the button around a span.
-        const { selector, elements: matches } = generateSelector(this, element, { cache });
+        const { selector, elements: matches } = generateSelector(this, element, options);
         if (!Array.isArray(matches) || matches.length !== 1 || seen.has(matches[0]))
           continue;
         const target = matches[0];

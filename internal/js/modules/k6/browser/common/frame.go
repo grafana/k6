@@ -1632,27 +1632,69 @@ type ListSelectorsEntry struct {
 	Selector string `json:"selector"`
 }
 
-// ListSelectors returns an entry for each element in the frame of the given
-// kind: "interactive" (the default when kind is empty), "content" or "all".
-// Each entry has a selector that matches only that element, and the
-// equivalent locator code.
+// ListSelectors returns an entry for each element in the frame and its visible
+// child frames, of the given kind: "interactive" (the default when kind is
+// empty), "content" or "all". Each entry has a selector that matches only that
+// element, and the equivalent locator code, both starting from the page.
 func (f *Frame) ListSelectors(kind string) ([]ListSelectorsEntry, error) {
 	f.log.Debugf("Frame:ListSelectors", "fid:%s furl:%q kind:%q", f.ID(), f.URL(), kind)
 
-	switch kind {
-	case "":
-		kind = "interactive"
-	case "interactive", "content", "all":
-	default:
-		return nil, fmt.Errorf("kind must be one of interactive, content or all, got %q", kind)
+	kind, err := normalizeListSelectorsKind(kind)
+	if err != nil {
+		return nil, err
+	}
+	if f.IsDetached() {
+		return nil, errors.New("listing selectors: frame is detached")
 	}
 
+	entries, err := f.listSelectors(kind)
+	if err != nil {
+		return nil, err
+	}
+	if err = f.prefixWithFramePath(entries); err != nil {
+		return nil, err
+	}
+
+	return entries, nil
+}
+
+// normalizeListSelectorsKind checks a listSelectors kind, and returns
+// "interactive" for an empty one.
+func normalizeListSelectorsKind(kind string) (string, error) {
+	switch kind {
+	case "":
+		return "interactive", nil
+	case "interactive", "content", "all":
+		return kind, nil
+	}
+	return "", fmt.Errorf("kind must be one of interactive, content or all, got %q", kind)
+}
+
+// listedItem is an item of the injected script's listing: an entry, or a
+// visible child frame whose entries go in its place.
+type listedItem struct {
+	ListSelectorsEntry
+
+	FrameSelector string `json:"frameSelector"`
+	FrameLocator  string `json:"frameLocator"`
+}
+
+// listSelectors lists the elements of this frame, relative to it.
+func (f *Frame) listSelectors(kind string) ([]ListSelectorsEntry, error) {
 	document, err := f.document()
 	if err != nil {
 		return nil, fmt.Errorf("getting document: %w", err)
 	}
-	result, err := document.evalWithScript(
-		f.ctx,
+
+	return listSelectorsIn(document, kind)
+}
+
+// listSelectorsIn lists the elements under root, a document or an element,
+// relative to root. The entries of each visible child frame go where its
+// iframe is.
+func listSelectorsIn(root *ElementHandle, kind string) ([]ListSelectorsEntry, error) {
+	result, err := root.evalWithScript(
+		root.ctx,
 		evalOptions{forceCallable: true, returnByValue: true},
 		`(node, injected, kind) => injected.listSelectors(node, kind)`,
 		kind,
@@ -1660,12 +1702,127 @@ func (f *Frame) ListSelectors(kind string) ([]ListSelectorsEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing selectors: %w", err)
 	}
-	var entries []ListSelectorsEntry
-	if err := convert(result, &entries); err != nil {
+	var items []listedItem
+	if err := convert(result, &items); err != nil {
 		return nil, fmt.Errorf("converting the list of selectors: %w", err)
 	}
 
+	entries := make([]ListSelectorsEntry, 0, len(items))
+	for _, item := range items {
+		if item.FrameSelector == "" {
+			entries = append(entries, item.ListSelectorsEntry)
+			continue
+		}
+		entries = append(entries, listChildFrame(root, item.FrameSelector, item.FrameLocator, kind)...)
+	}
+
 	return entries, nil
+}
+
+// listChildFrame lists the elements of the child frame whose iframe matches
+// frameSelector under root, relative to root. Frames that haven't loaded yet,
+// or that go away during the call, are skipped.
+func listChildFrame(root *ElementHandle, frameSelector, frameLocator, kind string) []ListSelectorsEntry {
+	child, err := childFrame(root, frameSelector)
+	if err != nil || !child.hasContext(mainWorld) {
+		root.logger.Debugf("listChildFrame", "skipping frame %q: %v", frameSelector, err)
+		return nil
+	}
+	entries, err := child.listSelectors(kind)
+	if err != nil {
+		root.logger.Debugf("listChildFrame", "skipping frame %q: %v", frameSelector, err)
+		return nil
+	}
+	for i := range entries {
+		prefixListedEntry(&entries[i], frameSelector+enterFrameSeparator, "page"+frameLocator)
+	}
+
+	return entries
+}
+
+// childFrame returns the frame of the iframe element that matches selector
+// under root.
+func childFrame(root *ElementHandle, selector string) (*Frame, error) {
+	element, err := root.Query(selector, true)
+	if err != nil {
+		return nil, err
+	}
+	if element == nil {
+		return nil, fmt.Errorf("no iframe matches %q", selector)
+	}
+	defer func() { _ = element.Dispose() }()
+
+	return element.ContentFrame()
+}
+
+// prefixWithFramePath makes entries listed in this frame start from the page,
+// by adding each iframe from this frame up to the main frame.
+func (f *Frame) prefixWithFramePath(entries []ListSelectorsEntry) error {
+	for frame := f; frame.ParentFrame() != nil; frame = frame.ParentFrame() {
+		frameSelector, frameLocator, err := frame.selectorInParent()
+		if err != nil {
+			return err
+		}
+		for i := range entries {
+			prefixListedEntry(&entries[i], frameSelector+enterFrameSeparator, "page"+frameLocator)
+		}
+	}
+
+	return nil
+}
+
+// selectorInParent returns the selector of this frame's iframe element in the
+// parent frame, and the frameLocator() code that enters it.
+func (f *Frame) selectorInParent() (string, string, error) {
+	element, err := f.FrameElement()
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = element.Dispose() }()
+
+	result, err := element.evalWithScript(
+		f.ctx,
+		evalOptions{forceCallable: true, returnByValue: true},
+		`(node, injected) => injected.frameSelector(node)`,
+	)
+	if err != nil {
+		return "", "", fmt.Errorf("getting the selector of the frame element: %w", err)
+	}
+	m, _ := result.(map[string]any)
+	frameSelector, _ := m["frameSelector"].(string)
+	frameLocator, _ := m["frameLocator"].(string)
+
+	return frameSelector, frameLocator, nil
+}
+
+// enterFrameSeparator joins an iframe's selector to a selector in its frame.
+const enterFrameSeparator = " >> internal:control=enter-frame >> "
+
+// prefixListedEntry puts selectorPrefix in front of an entry's selector, and
+// codePrefix in place of the "page" that its locator code starts with.
+func prefixListedEntry(entry *ListSelectorsEntry, selectorPrefix, codePrefix string) {
+	entry.Selector = selectorPrefix + entry.Selector
+	entry.Locator = codePrefix + strings.TrimPrefix(entry.Locator, "page")
+}
+
+// locatorCode returns the k6 locator code for selector, such as
+// page.getByRole('dialog').
+func locatorCode(h *ElementHandle, selector string) (string, error) {
+	result, err := h.evalWithScript(
+		h.ctx,
+		evalOptions{forceCallable: true, returnByValue: true},
+		`(node, injected, selector) => injected.locatorCode(selector)`,
+		selector,
+	)
+	if err != nil {
+		return "", fmt.Errorf("getting the locator code of %q: %w", selector, err)
+	}
+	code, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected locator code: %T", result)
+	}
+
+	return code, nil
 }
 
 // Locator creates and returns a new locator for this frame.
