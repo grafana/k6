@@ -2064,6 +2064,22 @@ func TestPageOnMetric(t *testing.T) {
 			want: "ping-1",
 		},
 		{
+			name: "group_by_url_without_matches",
+			fun: `page.on('metric', (metric) => {
+				if (metric.url?.includes('/ping?h=')) {
+					metric.tag({name: metric.url.split('?')[0]});
+				}
+			});`,
+			wantRegex: `^http://127\.0\.0\.1:[0-9]+/ping$`,
+		},
+		{
+			name: "empty_matches_groups_nothing",
+			fun: `page.on('metric', (metric) => {
+				metric.tag({name: 'unused', matches: []});
+			});`,
+			wantRegex: `^http://127\.0\.0\.1:[0-9]+/ping\?h=[0-9a-z]+$`,
+		},
+		{
 			// A single page.on but with multiple calls to Tag.
 			name: "multi_tag",
 			fun: `page.on('metric', (metric) => {

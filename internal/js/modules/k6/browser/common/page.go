@@ -422,11 +422,9 @@ func (p *Page) initEvents() {
 	}()
 }
 
-// MetricEvent is the type that is exported to JS. It is currently only used to
-// match on the urlTag and return a name when a match is found.
+// MetricEvent lets a page.on('metric') handler group metrics by URL.
 type MetricEvent struct {
-	// The URL value from the metric's url tag. It will be used to match
-	// against the URL grouping regexs.
+	// The original URL, even if a previous handler has renamed the metric.
 	url string
 	// The method of the request made to the URL.
 	method string
@@ -438,12 +436,17 @@ type MetricEvent struct {
 	isUserURLTagNameExist bool
 }
 
+// URL returns the original URL of the metric.
+func (e *MetricEvent) URL() string {
+	return e.url
+}
+
 // TagMatches contains the name tag and matches used to match against existing
 // metric tags that are about to be emitted.
 type TagMatches struct {
 	// The name to send back to the caller of the handler.
 	TagName string `js:"name"`
-	// The patterns to match against.
+	// Omit matches to rename the current metric. An empty list matches nothing.
 	Matches []Match `js:"matches"`
 }
 
@@ -456,14 +459,14 @@ type Match struct {
 	Method string `js:"method"`
 }
 
-// Tag will find the first match given the URLTagPatterns and the URL from
-// the metric tag and update the name field.
+// Tag renames the metric if no filters were provided or any of them matches.
 func (e *MetricEvent) Tag(rm RegExMatcher, matches TagMatches) error {
 	name := strings.TrimSpace(matches.TagName)
 	if name == "" {
 		return fmt.Errorf("name %q is invalid", matches.TagName)
 	}
 
+	matched := matches.Matches == nil
 	for _, m := range matches.Matches {
 		// Validate the request method type if it has been assigned in a Match.
 		method := strings.TrimSpace(m.Method)
@@ -483,30 +486,25 @@ func (e *MetricEvent) Tag(rm RegExMatcher, matches TagMatches) error {
 
 		// matchesRegex is a function that will perform the regex test in the Sobek
 		// runtime.
-		matched, err := rm(m.URLRegEx, e.url)
+		ok, err := rm(m.URLRegEx, e.url)
 		if err != nil {
 			return err
 		}
 
-		if matched {
-			e.isUserURLTagNameExist = true
-			e.userProvidedURLTagName = name
-			return nil
+		if ok {
+			matched = true
+			break
 		}
 	}
 
+	if matched {
+		e.isUserURLTagNameExist = true
+		e.userProvidedURLTagName = name
+	}
 	return nil
 }
 
-// urlTagName is used to match the given url with the matches defined by the
-// user. Currently matches only contains url. When a match is found a user
-// defined name, which is to be used in the urls place in the url metric tag,
-// is returned.
-//
-// The check is done by calling the handlers that were registered with
-// `page.on('metric')`. The user will need to use `Tag` to supply the
-// url regexes and the matching is done from within there. If a match is found,
-// the supplied name is returned back upstream to the caller of urlTagName.
+// urlTagName returns the last name set by a page.on('metric') handler.
 func (p *Page) urlTagName(url string, method string) (string, bool) {
 	var (
 		tag         string
