@@ -9,6 +9,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -429,62 +430,89 @@ func (c *Client) parseRequest(
 	return result, nil
 }
 
+func batchParseErrorResponse(c *Client, err error) *Response {
+	resp := httpext.NewResponse()
+	resp.Error = err.Error()
+	if k6e, ok := errors.AsType[httpext.K6Error](err); ok {
+		resp.ErrorCode = int(k6e.Code)
+	}
+	return c.responseFromHTTPext(resp)
+}
+
+type batchParseError struct {
+	key any
+	err error
+}
+
+func firstBatchParseError(parseErrs []batchParseError) error {
+	if len(parseErrs) == 0 {
+		return nil
+	}
+	return parseErrs[0].err
+}
+
 func (c *Client) prepareBatchArray(requests []any) (
-	[]httpext.BatchParsedHTTPRequest, []*Response, error,
+	[]httpext.BatchParsedHTTPRequest, []*Response, []batchParseError,
 ) {
 	reqCount := len(requests)
-	batchReqs := make([]httpext.BatchParsedHTTPRequest, reqCount)
+	batchReqs := make([]httpext.BatchParsedHTTPRequest, 0, reqCount)
 	results := make([]*Response, reqCount)
+	var parseErrs []batchParseError
 
 	for i, req := range requests {
 		resp := httpext.NewResponse()
 		parsedReq, err := c.parseBatchRequest(i, req)
 		if err != nil {
-			resp.Error = err.Error()
-			if k6e, ok := errors.AsType[httpext.K6Error](err); ok {
-				resp.ErrorCode = int(k6e.Code)
-			}
-			results[i] = c.responseFromHTTPext(resp)
-			return batchReqs, results, err
+			// Isolate the parse failure so remaining valid requests can still be sent.
+			results[i] = batchParseErrorResponse(c, err)
+			parseErrs = append(parseErrs, batchParseError{key: i, err: err})
+			continue
 		}
-		batchReqs[i] = httpext.BatchParsedHTTPRequest{
+		batchReqs = append(batchReqs, httpext.BatchParsedHTTPRequest{
 			ParsedHTTPRequest: parsedReq,
 			Response:          resp,
-		}
+		})
 		results[i] = c.responseFromHTTPext(resp)
 	}
 
-	return batchReqs, results, nil
+	return batchReqs, results, parseErrs
 }
 
 func (c *Client) prepareBatchObject(requests map[string]any) (
-	[]httpext.BatchParsedHTTPRequest, map[string]*Response, error,
+	[]httpext.BatchParsedHTTPRequest, map[string]*Response, []batchParseError,
 ) {
 	reqCount := len(requests)
-	batchReqs := make([]httpext.BatchParsedHTTPRequest, reqCount)
+	batchReqs := make([]httpext.BatchParsedHTTPRequest, 0, reqCount)
 	results := make(map[string]*Response, reqCount)
+	var parseErrs []batchParseError
 
-	i := 0
 	for key, req := range requests {
 		resp := httpext.NewResponse()
 		parsedReq, err := c.parseBatchRequest(key, req)
 		if err != nil {
-			resp.Error = err.Error()
-			if k6e, ok := errors.AsType[httpext.K6Error](err); ok {
-				resp.ErrorCode = int(k6e.Code)
-			}
-			results[key] = c.responseFromHTTPext(resp)
-			return batchReqs, results, err
+			// Isolate the parse failure so remaining valid requests can still be sent.
+			results[key] = batchParseErrorResponse(c, err)
+			parseErrs = append(parseErrs, batchParseError{key: key, err: err})
+			continue
 		}
-		batchReqs[i] = httpext.BatchParsedHTTPRequest{
+		batchReqs = append(batchReqs, httpext.BatchParsedHTTPRequest{
 			ParsedHTTPRequest: parsedReq,
 			Response:          resp,
-		}
+		})
 		results[key] = c.responseFromHTTPext(resp)
-		i++
 	}
 
-	return batchReqs, results, nil
+	// Map iteration order is random; sort so logging and throw use a stable key order.
+	slices.SortFunc(parseErrs, func(a, b batchParseError) int {
+		aKey, aOK := a.key.(string)
+		bKey, bOK := b.key.(string)
+		if !aOK || !bOK {
+			return 0
+		}
+		return strings.Compare(aKey, bKey)
+	})
+
+	return batchReqs, results, parseErrs
 }
 
 // Batch makes multiple simultaneous HTTP requests. The provideds reqsV should be an array of request
@@ -502,43 +530,54 @@ func (c *Client) Batch(reqsV ...sobek.Value) (any, error) {
 	}
 	var (
 		err       error
+		parseErrs []batchParseError
 		batchReqs []httpext.BatchParsedHTTPRequest
 		results   any // either []*Response or map[string]*Response
 	)
 
 	switch v := reqsV[0].Export().(type) {
 	case []any:
-		batchReqs, results, err = c.prepareBatchArray(v)
+		batchReqs, results, parseErrs = c.prepareBatchArray(v)
 	case map[string]any:
-		batchReqs, results, err = c.prepareBatchObject(v)
+		batchReqs, results, parseErrs = c.prepareBatchObject(v)
 	default:
 		return nil, fmt.Errorf("invalid http.batch() argument type %T", v)
 	}
 
-	if err != nil {
-		if state.Options.Throw.Bool {
-			return nil, err
-		}
-		state.Logger.WithField("error", err).Warn("A batch request failed")
-		return results, nil
-	}
-
 	reqCount := len(batchReqs)
-	errs := httpext.MakeBatchRequests(
-		c.moduleInstance.vu.Context(), state, batchReqs, reqCount,
-		int(state.Options.Batch.Int64), int(state.Options.BatchPerHost.Int64),
-	)
+	if reqCount > 0 {
+		errs := httpext.MakeBatchRequests(
+			c.moduleInstance.vu.Context(), state, batchReqs, reqCount,
+			int(state.Options.Batch.Int64), int(state.Options.BatchPerHost.Int64),
+		)
 
-	for range reqCount {
-		if e := <-errs; e != nil && err == nil { // Save only the first error
-			err = e
+		for range reqCount {
+			if e := <-errs; e != nil && err == nil { // Save only the first error
+				err = e
+			}
+		}
+		for _, req := range batchReqs {
+			if req.Response != nil {
+				c.processResponse(req.Response, req.ResponseType)
+			}
 		}
 	}
-	for _, req := range batchReqs {
-		if req.Response != nil {
-			c.processResponse(req.Response, req.ResponseType)
+
+	if parseErr := firstBatchParseError(parseErrs); parseErr != nil {
+		if state.Options.Throw.Bool {
+			return nil, parseErr
+		}
+		for _, pe := range parseErrs {
+			entry := state.Logger.WithField("error", pe.err)
+			if index, ok := pe.key.(int); ok {
+				entry = entry.WithField("index", index)
+			} else {
+				entry = entry.WithField("key", pe.key)
+			}
+			entry.Warn("A batch request failed")
 		}
 	}
+
 	return results, err
 }
 

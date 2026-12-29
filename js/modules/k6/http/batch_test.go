@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.k6.io/k6/v2/internal/lib/testutils"
 	"go.k6.io/k6/v2/metrics"
 )
 
@@ -118,13 +119,13 @@ func TestBatchErrorNoPanic(t *testing.T) {
 		{
 			name: "array", code: `[
 						["GET", "https:// invalidurl.com"],
-						["GET", "https://somevalidurl.com"],
+						["GET", "HTTPBIN_URL/get"],
 					]`,
 		},
 		{
 			name: "object", code: `[
 						{method: "GET", url: "https:// invalidurl.com"},
-						{method: "GET", url: "https://somevalidurl.com"},
+						{method: "GET", url: "HTTPBIN_URL/get"},
 					]`,
 		},
 	}
@@ -133,34 +134,339 @@ func TestBatchErrorNoPanic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ts := newTestCase(t)
+			tb := ts.tb
 			state := ts.runtime.VU.State()
 			rt := ts.runtime.VU.Runtime()
+			sr := tb.Replacer.Replace
 			oldThrow := state.Options.Throw.Bool
 			state.Options.Throw.Bool = false
 			defer func() { state.Options.Throw.Bool = oldThrow }()
 
-			ret, err := rt.RunString(fmt.Sprintf(`
+			ret, err := rt.RunString(sr(fmt.Sprintf(`
 						(function(){
 							var r = http.batch(%s);
 							if (r.length !== 2) throw new Error('unexpected responses length: '+r.length);
-							if (r[1] !== null) throw new Error('expected response at index 1 to be null');
+							if (r[1] === null) throw new Error('expected response at index 1 to be non-null');
+							if (r[1].status !== 200) throw new Error('expected successful response, got '+r[1].status);
 							r[0].html();
 							r[0].json();
 	            		    return r[0].error_code; // not reached because of json()
 						})()
-					`, tc.code))
+					`, tc.code)))
 			require.Error(t, err)
 			assert.Nil(t, ret)
 			assert.Contains(t, err.Error(), "unexpected end of JSON input")
-			logEntry := ts.hook.LastEntry()
-			require.NotNil(t, logEntry)
-			assert.Equal(t, logrus.WarnLevel, logEntry.Level)
-			e, ok := logEntry.Data["error"].(error)
+			warnEntries := testutils.FilterEntries(ts.hook.Drain(), logrus.WarnLevel, "A batch request failed")
+			require.NotEmpty(t, warnEntries)
+			e, ok := warnEntries[0].Data["error"].(error)
 			require.True(t, ok)
 			assert.ErrorContains(t, e, invalidURLerr)
-			assert.Equal(t, "A batch request failed", logEntry.Message)
 		})
 	}
+}
+
+func TestBatchContinuesAfterParseError(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		code       string
+		metricURLs []string
+		warnCount  int
+	}{
+		{
+			name: "array of arrays",
+			code: `
+				var res = http.batch([
+					["GET", "HTTPBIN_URL/get?r=first"],
+					["GET", "https:// invalidurl.com"],
+					["GET", "HTTPBIN_URL/get?r=second"],
+				]);
+				if (res.length !== 3) throw new Error("unexpected responses length: " + res.length);
+				if (res[0].status != 200) throw new Error("expected first request to succeed, got " + res[0].status);
+				if (res[0].json().args.r != "first") throw new Error("wrong first response: " + res[0].body);
+				if (res[1].error_code != 1020) throw new Error("expected parse error, got " + res[1].error_code);
+				if (res[1].error.indexOf("invalid URL") === -1) throw new Error("unexpected error: " + res[1].error);
+				if (res[1].status != 0) throw new Error("expected failed parse to keep status 0, got " + res[1].status);
+				if (res[2].status != 200) throw new Error("expected second request to succeed, got " + res[2].status);
+				if (res[2].json().args.r != "second") throw new Error("wrong second response: " + res[2].body);
+			`,
+			metricURLs: []string{"HTTPBIN_URL/get?r=first", "HTTPBIN_URL/get?r=second"},
+			warnCount:  1,
+		},
+		{
+			name: "array of objects",
+			code: `
+				var res = http.batch([
+					{method: "GET", url: "HTTPBIN_URL/get?r=obj1"},
+					{method: "GET", url: "https:// invalidurl.com"},
+					{method: "GET", url: "HTTPBIN_URL/get?r=obj2"},
+				]);
+				if (res.length !== 3) throw new Error("unexpected responses length: " + res.length);
+				if (res[0].status != 200) throw new Error("expected first request to succeed, got " + res[0].status);
+				if (res[1].error_code != 1020) throw new Error("expected parse error, got " + res[1].error_code);
+				if (res[2].status != 200) throw new Error("expected third request to succeed, got " + res[2].status);
+			`,
+			metricURLs: []string{"HTTPBIN_URL/get?r=obj1", "HTTPBIN_URL/get?r=obj2"},
+			warnCount:  1,
+		},
+		{
+			name: "array of URL strings",
+			code: `
+				var res = http.batch([
+					"HTTPBIN_URL/get?r=short1",
+					"https:// invalidurl.com",
+					"HTTPBIN_URL/get?r=short2",
+				]);
+				if (res.length !== 3) throw new Error("unexpected responses length: " + res.length);
+				if (res[0].status != 200) throw new Error("expected first request to succeed, got " + res[0].status);
+				if (res[1].error_code != 1020) throw new Error("expected parse error, got " + res[1].error_code);
+				if (res[2].status != 200) throw new Error("expected third request to succeed, got " + res[2].status);
+			`,
+			metricURLs: []string{"HTTPBIN_URL/get?r=short1", "HTTPBIN_URL/get?r=short2"},
+			warnCount:  1,
+		},
+		{
+			name: "named object",
+			code: `
+				var res = http.batch({
+					good: ["GET", "HTTPBIN_URL/get?r=good"],
+					bad: ["GET", "https:// invalidurl.com"],
+					alsogood: "HTTPBIN_URL/get?r=alsogood",
+					missing: {method: "GET"},
+				});
+				if (Object.keys(res).length !== 4) throw new Error("unexpected response keys: " + Object.keys(res));
+				if (res.good.status != 200) throw new Error("expected good request to succeed, got " + res.good.status);
+				if (res.good.json().args.r != "good") throw new Error("wrong good response: " + res.good.body);
+				if (res.alsogood.status != 200) throw new Error("expected alsogood request to succeed, got " + res.alsogood.status);
+				if (res.bad.error_code != 1020) throw new Error("expected parse error, got " + res.bad.error_code);
+				if (res.missing.error.indexOf("doesn't have a url key") === -1) {
+					throw new Error("expected missing url error, got " + res.missing.error);
+				}
+			`,
+			metricURLs: []string{"HTTPBIN_URL/get?r=good", "HTTPBIN_URL/get?r=alsogood"},
+			warnCount:  2,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := newTestCase(t)
+			tb := ts.tb
+			samples := ts.samples
+			rt := ts.runtime.VU.Runtime()
+			state := ts.runtime.VU.State()
+			sr := tb.Replacer.Replace
+
+			oldThrow := state.Options.Throw.Bool
+			state.Options.Throw.Bool = false
+			defer func() { state.Options.Throw.Bool = oldThrow }()
+
+			_, err := rt.RunString(sr(tc.code))
+			require.NoError(t, err)
+
+			warnEntries := testutils.FilterEntries(ts.hook.Drain(), logrus.WarnLevel, "A batch request failed")
+			require.Len(t, warnEntries, tc.warnCount)
+
+			bufSamples := metrics.GetBufferedSamples(samples)
+			for _, metricURL := range tc.metricURLs {
+				assertRequestMetricsEmitted(t, bufSamples, "GET", sr(metricURL), 200, "")
+			}
+		})
+	}
+}
+
+func TestBatchThrowAfterParseError(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		code      string
+		metricURL string
+		expErr    string
+	}{
+		{
+			name: "array",
+			code: `http.batch([
+				["GET", "HTTPBIN_URL/get?r=throw-array"],
+				["GET", "https:// invalidurl.com"],
+			]);`,
+			metricURL: "HTTPBIN_URL/get?r=throw-array",
+			expErr:    invalidURLerr,
+		},
+		{
+			name: "named object",
+			code: `http.batch({
+				good: ["GET", "HTTPBIN_URL/get?r=throw-object"],
+				bad: ["GET", "https:// invalidurl.com"],
+			});`,
+			metricURL: "HTTPBIN_URL/get?r=throw-object",
+			expErr:    invalidURLerr,
+		},
+		{
+			name: "named object first sorted key",
+			code: `http.batch({
+				zeta: ["GET", "https:// invalidurl.com"],
+				good: ["GET", "HTTPBIN_URL/get?r=throw-object-sorted"],
+				alpha: {method: "GET"},
+			});`,
+			metricURL: "HTTPBIN_URL/get?r=throw-object-sorted",
+			expErr:    "batch request alpha doesn't have a url key",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := newTestCase(t)
+			tb := ts.tb
+			samples := ts.samples
+			rt := ts.runtime.VU.Runtime()
+			sr := tb.Replacer.Replace
+
+			_, err := rt.RunString(sr(tc.code))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.expErr)
+
+			bufSamples := metrics.GetBufferedSamples(samples)
+			assertRequestMetricsEmitted(t, bufSamples, "GET", sr(tc.metricURL), 200, "")
+		})
+	}
+}
+
+func TestBatchAllEntriesFailToParse(t *testing.T) {
+	t.Parallel()
+	ts := newTestCase(t)
+	rt := ts.runtime.VU.Runtime()
+	state := ts.runtime.VU.State()
+
+	oldThrow := state.Options.Throw.Bool
+	state.Options.Throw.Bool = false
+	defer func() { state.Options.Throw.Bool = oldThrow }()
+
+	ret, err := rt.RunString(`
+		(function() {
+			var res = http.batch([
+				["GET", "https:// invalidurl.com"],
+				{method: "GET"},
+			]);
+			if (res.length !== 2) throw new Error("unexpected responses length: " + res.length);
+			return {
+				first_code: res[0].error_code,
+				first_error: res[0].error,
+				second_error: res[1].error,
+			};
+		})()
+	`)
+	require.NoError(t, err)
+	retobj, ok := ret.Export().(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, int64(1020), retobj["first_code"])
+	require.Equal(t, invalidURLerr, retobj["first_error"])
+	require.Contains(t, retobj["second_error"], "doesn't have a url key")
+
+	warnEntries := testutils.FilterEntries(ts.hook.Drain(), logrus.WarnLevel, "A batch request failed")
+	require.Len(t, warnEntries, 2)
+	assert.Equal(t, 0, warnEntries[0].Data["index"])
+	assert.Equal(t, 1, warnEntries[1].Data["index"])
+}
+
+func TestBatchLogsEveryParseError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("array", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestCase(t)
+		tb := ts.tb
+		rt := ts.runtime.VU.Runtime()
+		state := ts.runtime.VU.State()
+		sr := tb.Replacer.Replace
+
+		oldThrow := state.Options.Throw.Bool
+		state.Options.Throw.Bool = false
+		defer func() { state.Options.Throw.Bool = oldThrow }()
+
+		_, err := rt.RunString(sr(`
+			var res = http.batch([
+				["GET", "https:// invalidurl.com"],
+				["GET", "HTTPBIN_URL/get?r=log-array"],
+				{method: "GET"},
+			]);
+			if (res.length !== 3) throw new Error("unexpected responses length: " + res.length);
+			if (res[1].status != 200) throw new Error("expected valid request to succeed, got " + res[1].status);
+		`))
+		require.NoError(t, err)
+
+		warnEntries := testutils.FilterEntries(ts.hook.Drain(), logrus.WarnLevel, "A batch request failed")
+		require.Len(t, warnEntries, 2)
+
+		require.Equal(t, 0, warnEntries[0].Data["index"])
+		e, ok := warnEntries[0].Data["error"].(error)
+		require.True(t, ok)
+		assert.ErrorContains(t, e, invalidURLerr)
+
+		require.Equal(t, 2, warnEntries[1].Data["index"])
+		e, ok = warnEntries[1].Data["error"].(error)
+		require.True(t, ok)
+		assert.ErrorContains(t, e, "batch request 2 doesn't have a url key")
+	})
+
+	t.Run("named object", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestCase(t)
+		tb := ts.tb
+		rt := ts.runtime.VU.Runtime()
+		state := ts.runtime.VU.State()
+		sr := tb.Replacer.Replace
+
+		oldThrow := state.Options.Throw.Bool
+		state.Options.Throw.Bool = false
+		defer func() { state.Options.Throw.Bool = oldThrow }()
+
+		const iterations = 20
+		var firstKeys []string
+		for i := range iterations {
+			_, err := rt.RunString(sr(`
+				var res = http.batch({
+					zeta: ["GET", "https:// invalidurl.com"],
+					good: ["GET", "HTTPBIN_URL/get?r=log-object"],
+					alpha: {method: "GET"},
+					mid: ["GET", "https:// alsoinvalid.com"],
+				});
+				if (Object.keys(res).length !== 4) throw new Error("unexpected response keys: " + Object.keys(res));
+				if (res.good.status != 200) throw new Error("expected valid request to succeed, got " + res.good.status);
+			`))
+			require.NoError(t, err)
+
+			warnEntries := testutils.FilterEntries(ts.hook.Drain(), logrus.WarnLevel, "A batch request failed")
+			require.Len(t, warnEntries, 3)
+
+			keys := make([]string, 0, len(warnEntries))
+			for _, entry := range warnEntries {
+				key, ok := entry.Data["key"].(string)
+				require.True(t, ok)
+				keys = append(keys, key)
+			}
+			require.Equal(t, []string{"alpha", "mid", "zeta"}, keys)
+
+			e, ok := warnEntries[0].Data["error"].(error)
+			require.True(t, ok)
+			assert.ErrorContains(t, e, "batch request alpha doesn't have a url key")
+			e, ok = warnEntries[1].Data["error"].(error)
+			require.True(t, ok)
+			assert.ErrorContains(t, e, "invalid URL")
+			e, ok = warnEntries[2].Data["error"].(error)
+			require.True(t, ok)
+			assert.ErrorContains(t, e, invalidURLerr)
+
+			if i == 0 {
+				firstKeys = keys
+			} else {
+				require.Equal(t, firstKeys, keys)
+			}
+		}
+	})
 }
 
 func TestBatchGet(t *testing.T) {
