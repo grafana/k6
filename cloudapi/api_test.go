@@ -162,7 +162,11 @@ func TestCreateTestRun(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			called++
 			w.WriteHeader(http.StatusForbidden)
-			fprint(t, w, `{"error": {"code": 0, "message": "Validation failed", "details": { "name": ["Shorter than minimum length 2."]}}}`)
+			fprint(t, w, `{"error": {
+				"message": "Validation failed",
+				"details": {"name": ["Legacy validation message."]},
+				"field_errors": {"name": ["Shorter than minimum length 2."]}
+			}}`)
 		}))
 		defer server.Close()
 

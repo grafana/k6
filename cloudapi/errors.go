@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 )
 
@@ -16,13 +15,8 @@ type ResponseError struct {
 
 	Code        int                 `json:"code"`
 	Message     string              `json:"message"`
-	Details     map[string][]string `json:"details"`
 	FieldErrors map[string][]string `json:"field_errors"`
 	Errors      []string            `json:"errors"`
-}
-
-func contains(s []string, e string) bool {
-	return slices.Contains(s, e)
 }
 
 func (e ResponseError) Error() string {
@@ -36,24 +30,11 @@ func (e ResponseError) Error() string {
 		}
 	}
 
-	// `e.Details` is the old API version
-	// TODO: do not handle `details` when the old API becomes obsolete
-	var details []string
-	var detail string
-	for k, v := range e.Details {
-		detail = k + ": " + strings.Join(v, ", ")
-		details = append(details, detail)
-	}
-
-	for k, v := range e.FieldErrors {
-		detail = k + ": " + strings.Join(v, ", ")
-		// atm: `details` and `field_errors` could be duplicated
-		if !contains(details, detail) {
-			details = append(details, detail)
+	if len(e.FieldErrors) > 0 {
+		details := make([]string, 0, len(e.FieldErrors))
+		for field, messages := range e.FieldErrors {
+			details = append(details, field+": "+strings.Join(messages, ", "))
 		}
-	}
-
-	if len(details) > 0 {
 		msg += "\n " + strings.Join(details, "\n")
 	}
 
