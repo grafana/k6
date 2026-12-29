@@ -557,15 +557,15 @@ type Response struct {
 
 // NewHTTPResponse creates a new HTTP response.
 func NewHTTPResponse(
-	ctx context.Context, req *Request, resp *network.Response, timestamp cdp.MonotonicTime,
+	ctx context.Context, logger *log.Logger, req *Request, resp *network.Response, timestamp cdp.MonotonicTime,
 ) *Response {
 	vu := k6ext.GetVU(ctx)
-	state := vu.State()
+	if logger == nil {
+		logger = log.New(vu.State().Logger, GetIterationID(ctx))
+	}
 	r := Response{
-		ctx: ctx,
-		// TODO: Pass an internal logger instead of basing it on k6's logger?
-		// See https://go.k6.io/k6/v2/js/modules/k6/browser/issues/54
-		logger:            log.New(state.Logger, GetIterationID(ctx)),
+		ctx:               ctx,
+		logger:            logger,
 		request:           req,
 		remoteAddress:     &RemoteAddress{IPAddress: resp.RemoteIPAddress, Port: resp.RemotePort},
 		securityDetails:   nil,

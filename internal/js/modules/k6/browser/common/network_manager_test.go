@@ -1,9 +1,14 @@
 package common
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +25,7 @@ import (
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/network"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -306,7 +312,7 @@ func TestNetworkManagerEmitRequestResponseMetricsTimingSkew(t *testing.T) {
 				assert.WithinDurationf(t, tt.wantReq.wt, s.Time, time.Microsecond, "timing skew in %s", s.Metric.Name)
 			})
 			assert.Equalf(t, 1, n, "should emit %d request metric", 1)
-			res := NewHTTPResponse(vu.Context(), req,
+			res := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req,
 				&network.Response{Timing: &network.ResourceTiming{}},
 				cdp.MonotonicTime(float64(tt.res.ts.UnixNano())/1e9),
 			)
@@ -358,7 +364,7 @@ func TestNetworkManagerMetricsRetainRequestTagsAndMetadata(t *testing.T) {
 		eventInterceptor: &EventInterceptorMock{},
 	}
 	nm.emitRequestMetrics(req)
-	resp := NewHTTPResponse(vu.Context(), req, &network.Response{
+	resp := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req, &network.Response{
 		URL:    req.URL(),
 		Timing: &network.ResourceTiming{},
 	}, cdp.MonotonicTime(float64(now.UnixNano())/1e9))
@@ -403,7 +409,7 @@ func TestBrowserDataReceivedUsesEncodedDataLength(t *testing.T) {
 	require.NoError(t, err)
 
 	encodedDataLength := 12345.0
-	resp := NewHTTPResponse(vu.Context(), req, &network.Response{
+	resp := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req, &network.Response{
 		URL:    req.URL(),
 		Timing: &network.ResourceTiming{},
 	}, cdp.MonotonicTime(float64(now.UnixNano())/1e9))
@@ -446,7 +452,7 @@ func TestBrowserDataReceivedOmitsNegativeEncodedDataLength(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	resp := NewHTTPResponse(vu.Context(), req, &network.Response{
+	resp := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req, &network.Response{
 		URL:    req.URL(),
 		Timing: &network.ResourceTiming{},
 	}, cdp.MonotonicTime(float64(now.UnixNano())/1e9))
@@ -690,4 +696,254 @@ func TestCredentials_IsEmpty(t *testing.T) {
 			assert.Equal(t, tc.expected, tc.creds.IsEmpty())
 		})
 	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type loggerTestSession struct {
+	fakeSession
+	done    chan struct{}
+	execErr error
+}
+
+func (s *loggerTestSession) Done() <-chan struct{} { return s.done }
+
+func (s *loggerTestSession) on(context.Context, []string, chan Event) {}
+
+func (s *loggerTestSession) Execute(_ context.Context, method string, _, _ any) error {
+	if s.execErr != nil && method == network.CommandGetResponseBody {
+		return s.execErr
+	}
+	return nil
+}
+
+// TestNetworkManagerAndResponseInheritBrowserLogger verifies that
+// NetworkManager and Responses created from it (via onResponseReceived and
+// handleRequestRedirect) inherit the configured browser logger without
+// mutating k6's shared state.Logger, and fall back safely when logger is nil.
+func TestNetworkManagerAndResponseInheritBrowserLogger(t *testing.T) {
+	t.Parallel()
+
+	newEnv := func(t *testing.T, out *syncLogBuffer, execErr error) (
+		context.Context, *logrus.Logger, *k6ext.CustomMetrics, *loggerTestSession, //nolint:forbidigo
+	) {
+		t.Helper()
+
+		parent := logrus.New()
+		parent.SetOutput(out)
+		parent.SetLevel(logrus.InfoLevel)
+		parent.SetFormatter(&logrus.JSONFormatter{})
+		parent.SetReportCaller(false)
+
+		vu := k6test.NewVU(t)
+		vu.ActivateVU()
+		vu.StateField.Logger = parent
+		vu.StateField.Options = k6lib.Options{}
+
+		ctx := k6ext.WithVU(vu.Context(), vu)
+		ctx = WithIterationID(ctx, "iter-nm")
+
+		sess := &loggerTestSession{
+			done:    make(chan struct{}),
+			execErr: execErr,
+		}
+		close(sess.done)
+
+		k6m := k6ext.RegisterCustomMetrics(k6metrics.NewRegistry())
+		return ctx, parent, k6m, sess
+	}
+
+	newReq := func(t *testing.T, ctx context.Context, logger *log.Logger, sess session) *Request {
+		t.Helper()
+
+		req, err := NewRequest(ctx, logger, NewRequestParams{
+			event: &network.EventRequestWillBeSent{
+				RequestID: "req-1",
+				Request:   &network.Request{URL: "http://127.0.0.1/test", Method: "GET"},
+			},
+		})
+		require.NoError(t, err)
+		req.frame = &Frame{manager: &FrameManager{session: sess}}
+		return req
+	}
+
+	t.Run("debug level enables NetworkManager and Response debug logs without changing parent", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		ctx, parent, k6m, sess := newEnv(t, &out, errors.New("body unavailable"))
+		browserLog := log.New(parent, GetIterationID(ctx))
+		require.NoError(t, browserLog.SetLevel("debug"))
+
+		nm, err := NewNetworkManager(ctx, k6m, sess, nil, nil, &EventInterceptorMock{}, browserLog)
+		require.NoError(t, err)
+		defer nm.wg.Wait()
+
+		assert.Same(t, browserLog, nm.logger)
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+
+		req := newReq(t, ctx, browserLog, sess)
+		nm.reqIDToRequest[req.requestID] = req
+
+		nm.onResponseReceived(&network.EventResponseReceived{
+			RequestID: req.requestID,
+			Response:  &network.Response{URL: "http://127.0.0.1/test", Status: 200},
+		})
+		require.NotNil(t, req.response)
+		assert.Same(t, browserLog, req.response.logger)
+		_ = req.response.bodySize()
+
+		nm.handleRequestRedirect(req, &network.Response{URL: "http://127.0.0.1/redirect", Status: 302}, false, cdp.MonotonicTime(0))
+		require.NotNil(t, req.response)
+		assert.Same(t, browserLog, req.response.logger)
+		nm.wg.Wait()
+
+		parent.WithField("source", "console").Debug("hidden console debug")
+
+		logged := out.String()
+		assert.Contains(t, logged, "FrameManager:onResponseReceived")
+		assert.Contains(t, logged, "Response:bodySize:fetchBody")
+		assert.Contains(t, logged, "iter-nm")
+		assert.NotContains(t, logged, "hidden console debug")
+	})
+
+	t.Run("error level suppresses NetworkManager and Response info/warn/debug without changing parent", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		ctx, parent, k6m, sess := newEnv(t, &out, errors.New("body unavailable"))
+		browserLog := log.New(parent, GetIterationID(ctx))
+		require.NoError(t, browserLog.SetLevel("error"))
+
+		nm, err := NewNetworkManager(ctx, k6m, sess, nil, nil, &EventInterceptorMock{}, browserLog)
+		require.NoError(t, err)
+		defer nm.wg.Wait()
+
+		req := newReq(t, ctx, browserLog, sess)
+		nm.reqIDToRequest[req.requestID] = req
+
+		nm.onResponseReceived(&network.EventResponseReceived{
+			RequestID: req.requestID,
+			Response:  &network.Response{URL: "http://127.0.0.1/test", Status: 200},
+		})
+		require.NotNil(t, req.response)
+		_ = req.response.bodySize()
+
+		nm.logger.Warnf("NetworkManager", "hidden warn")
+		nm.logger.Errorf("NetworkManager", "visible error")
+		parent.WithField("source", "console").Info("Hello, World!")
+
+		logged := out.String()
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.Equal(t, logrus.ErrorLevel, nm.logger.GetLevel())
+		assert.Equal(t, logrus.ErrorLevel, req.response.logger.GetLevel())
+		assert.Contains(t, logged, "Hello, World!")
+		assert.Contains(t, logged, "visible error")
+		assert.NotContains(t, logged, "hidden warn")
+		assert.NotContains(t, logged, "FrameManager:onResponseReceived")
+		assert.NotContains(t, logged, "Response:bodySize:fetchBody")
+	})
+
+	t.Run("ReportCaller applies to NetworkManager and Response while parent stays JSON without caller", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		ctx, parent, k6m, sess := newEnv(t, &out, errors.New("body unavailable"))
+		browserLog := log.New(parent, GetIterationID(ctx))
+		require.NoError(t, browserLog.SetLevel("debug"))
+		browserLog.ReportCaller()
+
+		nm, err := NewNetworkManager(ctx, k6m, sess, nil, nil, &EventInterceptorMock{}, browserLog)
+		require.NoError(t, err)
+		defer nm.wg.Wait()
+
+		req := newReq(t, ctx, browserLog, sess)
+		resp := NewHTTPResponse(ctx, nm.logger, req, &network.Response{URL: "http://127.0.0.1/test", Status: 200}, cdp.MonotonicTime(0))
+
+		assert.False(t, parent.ReportCaller)
+		assert.IsType(t, &logrus.JSONFormatter{}, parent.Formatter)
+		assert.True(t, nm.logger.Logger.ReportCaller)
+		assert.IsType(t, &logrus.TextFormatter{}, nm.logger.Formatter)
+		assert.True(t, resp.logger.Logger.ReportCaller)
+		assert.IsType(t, &logrus.TextFormatter{}, resp.logger.Formatter)
+
+		parent.WithField("source", "console").Info("json parent")
+		parentLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(parentLines[len(parentLines)-1]), &parsed))
+		assert.Equal(t, "json parent", parsed["msg"])
+		assert.NotContains(t, parsed, "caller")
+		assert.NotContains(t, parsed, "func")
+
+		beforeResp := out.String()
+		_ = resp.bodySize()
+		respOutput := strings.TrimPrefix(out.String(), beforeResp)
+		assert.Contains(t, respOutput, "Response:bodySize:fetchBody")
+		assert.Contains(t, respOutput, "caller=")
+		assert.Contains(t, respOutput, "func=")
+	})
+
+	t.Run("category filter applies to NetworkManager and Response", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		ctx, parent, k6m, sess := newEnv(t, &out, errors.New("body unavailable"))
+		browserLog := log.New(parent, GetIterationID(ctx))
+		require.NoError(t, browserLog.SetLevel("debug"))
+		require.NoError(t, browserLog.SetCategoryFilter("^FrameManager"))
+
+		nm, err := NewNetworkManager(ctx, k6m, sess, nil, nil, &EventInterceptorMock{}, browserLog)
+		require.NoError(t, err)
+		defer nm.wg.Wait()
+
+		req := newReq(t, ctx, browserLog, sess)
+		nm.reqIDToRequest[req.requestID] = req
+		nm.onResponseReceived(&network.EventResponseReceived{
+			RequestID: req.requestID,
+			Response:  &network.Response{URL: "http://127.0.0.1/test", Status: 200},
+		})
+		require.NotNil(t, req.response)
+		_ = req.response.bodySize()
+
+		logged := out.String()
+		assert.Contains(t, logged, "FrameManager:onResponseReceived")
+		assert.NotContains(t, logged, "Response:bodySize:fetchBody")
+	})
+
+	t.Run("nil logger falls back to cloned state logger without mutating parent", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		ctx, parent, k6m, sess := newEnv(t, &out, nil)
+
+		nm, err := NewNetworkManager(ctx, k6m, sess, nil, nil, &EventInterceptorMock{}, nil)
+		require.NoError(t, err)
+		defer nm.wg.Wait()
+		require.NotNil(t, nm.logger)
+
+		req := newReq(t, ctx, nm.logger, sess)
+		resp := NewHTTPResponse(ctx, nil, req, &network.Response{URL: "http://127.0.0.1/test", Status: 200}, cdp.MonotonicTime(0))
+		require.NotNil(t, resp.logger)
+
+		require.NoError(t, nm.logger.SetLevel("error"))
+		require.NoError(t, resp.logger.SetLevel("warn"))
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.Equal(t, logrus.ErrorLevel, nm.logger.GetLevel())
+		assert.Equal(t, logrus.WarnLevel, resp.logger.GetLevel())
+	})
 }

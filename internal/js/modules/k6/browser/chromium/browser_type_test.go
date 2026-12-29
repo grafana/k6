@@ -1,12 +1,16 @@
 package chromium
 
 import (
+	"bytes"
 	"context"
 	"io/fs"
 	"net"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
+
+	"github.com/sirupsen/logrus"
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/env"
@@ -33,6 +37,158 @@ func TestBrowserTypeInitParsesEnvWithoutScenario(t *testing.T) {
 	_, opts, _, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
 	require.NoError(t, err)
 	require.NotNil(t, opts)
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestBrowserTypeInitIsolatesK6Logger verifies that K6_BROWSER_LOG,
+// K6_BROWSER_DEBUG, and K6_BROWSER_LOG_CALLER only configure the browser
+// logger and never mutate k6's shared VU logger (used by console.* and k6).
+func TestBrowserTypeInitIsolatesK6Logger(t *testing.T) {
+	t.Parallel()
+
+	t.Run("K6_BROWSER_LOG=error preserves k6 info logging", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		parent := logrus.New()
+		parent.SetOutput(&out)
+		parent.SetLevel(logrus.InfoLevel)
+
+		vu := k6test.NewVU(t, env.ConstLookup(env.LogLevel, "error"))
+		bt := NewBrowserType(vu)
+		vu.ActivateVU()
+		vu.StateField.Logger = parent
+
+		_, _, logger, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.Equal(t, logrus.ErrorLevel, logger.GetLevel())
+
+		parent.WithField("source", "console").Info("Hello, World!")
+		logger.Infof("Browser", "hidden browser info")
+		logger.Errorf("Browser", "shown browser error")
+
+		logged := out.String()
+		assert.Contains(t, logged, "Hello, World!")
+		assert.NotContains(t, logged, "hidden browser info")
+		assert.Contains(t, logged, "shown browser error")
+	})
+
+	t.Run("K6_BROWSER_LOG=debug keeps k6 at info level", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		parent := logrus.New()
+		parent.SetOutput(&out)
+		parent.SetLevel(logrus.InfoLevel)
+
+		vu := k6test.NewVU(t, env.ConstLookup(env.LogLevel, "debug"))
+		bt := NewBrowserType(vu)
+		vu.ActivateVU()
+		vu.StateField.Logger = parent
+
+		_, _, logger, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.True(t, logger.DebugMode())
+
+		parent.WithField("source", "console").Debug("hidden console debug")
+		logger.Debugf("Browser", "shown browser debug")
+
+		logged := out.String()
+		assert.NotContains(t, logged, "hidden console debug")
+		assert.Contains(t, logged, "shown browser debug")
+	})
+
+	t.Run("K6_BROWSER_DEBUG=true keeps k6 at info level", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		parent := logrus.New()
+		parent.SetOutput(&out)
+		parent.SetLevel(logrus.InfoLevel)
+
+		vu := k6test.NewVU(t, env.ConstLookup(env.BrowserEnableDebugging, "true"))
+		bt := NewBrowserType(vu)
+		vu.ActivateVU()
+		vu.StateField.Logger = parent
+
+		_, _, logger, err := bt.init(context.Background(), false, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.True(t, logger.DebugMode())
+	})
+
+	t.Run("K6_BROWSER_LOG_CALLER preserves k6 formatter and ReportCaller", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		parent := logrus.New()
+		parent.SetOutput(&out)
+		jsonFmt := &logrus.JSONFormatter{}
+		parent.SetFormatter(jsonFmt)
+		parent.SetReportCaller(false)
+
+		vu := k6test.NewVU(t, env.ConstLookup(env.LogCaller, "true"))
+		bt := NewBrowserType(vu)
+		vu.ActivateVU()
+		vu.StateField.Logger = parent
+
+		_, _, logger, err := bt.init(context.Background(), true, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+
+		assert.Same(t, jsonFmt, parent.Formatter)
+		assert.False(t, parent.ReportCaller)
+		assert.True(t, logger.Logger.ReportCaller)
+		assert.IsType(t, &logrus.TextFormatter{}, logger.Formatter)
+	})
+
+	t.Run("two init calls with different levels stay isolated", func(t *testing.T) {
+		t.Parallel()
+
+		var out syncLogBuffer
+		parent := logrus.New()
+		parent.SetOutput(&out)
+		parent.SetLevel(logrus.InfoLevel)
+
+		vuErr := k6test.NewVU(t, env.ConstLookup(env.LogLevel, "error"))
+		btErr := NewBrowserType(vuErr)
+		vuErr.ActivateVU()
+		vuErr.StateField.Logger = parent
+
+		vuDbg := k6test.NewVU(t, env.ConstLookup(env.LogLevel, "debug"))
+		btDbg := NewBrowserType(vuDbg)
+		vuDbg.ActivateVU()
+		vuDbg.StateField.Logger = parent
+
+		_, _, errLogger, err := btErr.init(context.Background(), true, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+		_, _, dbgLogger, err := btDbg.init(context.Background(), true, map[string]any{"type": "chromium"})
+		require.NoError(t, err)
+
+		assert.Equal(t, logrus.InfoLevel, parent.GetLevel())
+		assert.Equal(t, logrus.ErrorLevel, errLogger.GetLevel())
+		assert.Equal(t, logrus.DebugLevel, dbgLogger.GetLevel())
+	})
 }
 
 // TestValidateWSEndpoint pins the fast-fail validation for connectOverCDP
