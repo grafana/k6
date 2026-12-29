@@ -453,7 +453,7 @@ func (s Selection) Get(def ...int) sobek.Value {
 		}
 		return s.rt.ToValue(items)
 
-	case def[0] < s.sel.Length() && def[0] > -s.sel.Length():
+	case def[0] < s.sel.Length() && def[0] >= -s.sel.Length():
 		return selToElement(s.Eq(def[0]))
 
 	default:
