@@ -240,13 +240,17 @@ func TestExtraInfoTracker_LoadingFinishedKeepsEntryForLateExtraInfo(t *testing.T
 	req, resp := newTrackedRequestResponse(ctx)
 
 	tracker.processResponse(reqID, resp, true)
-	tracker.requestWillBeSentExtraInfo(reqID, map[string][]string{"Cookie": {"a=1"}})
 
-	// The terminal event arrives while the response ExtraInfo is still
-	// missing. Readers must be unblocked (backstop)...
+	// The terminal event arrives while both ExtraInfo events are still
+	// missing, so the backstop below is the only thing that can unblock the
+	// readers. (Sending the request ExtraInfo first would resolve req's
+	// channel through pairing and mask a dropped backstop.)
 	tracker.loadingFinished(reqID)
 	assert.True(t, rawHeadersResolved(req.rawHeadersCh))
 	assert.True(t, rawHeadersResolved(resp.rawHeadersCh))
+	// The backstop unblocks readers without inventing raw headers...
+	assert.Nil(t, reqRawHeaders(req))
+	assert.Nil(t, respRawHeaders(resp))
 	// ... but the entry itself is kept so a late ExtraInfo can still pair.
 	assert.Contains(t, tracker.requests, reqID)
 
@@ -273,14 +277,59 @@ func TestExtraInfoTracker_LoadingFailedBehavesLikeLoadingFinished(t *testing.T) 
 	tracker.loadingFailed(reqID)
 	assert.NotContains(t, tracker.requests, reqID)
 
-	// A pending one: the entry survives for a late ExtraInfo event.
-	_, pending := newTrackedRequestResponse(ctx)
+	// A pending one: the backstop unblocks both readers (asserted below, since
+	// nothing else resolves their channels), and the entry survives for a
+	// late ExtraInfo event.
+	pendingReq, pending := newTrackedRequestResponse(ctx)
 	tracker.processResponse(reqID, pending, true)
 	tracker.loadingFailed(reqID)
+	assert.True(t, rawHeadersResolved(pendingReq.rawHeadersCh))
+	assert.True(t, rawHeadersResolved(pending.rawHeadersCh))
+	assert.Nil(t, reqRawHeaders(pendingReq))
+	assert.Nil(t, respRawHeaders(pending))
 	assert.Contains(t, tracker.requests, reqID)
 	lateHeaders := map[string][]string{"X-Late": {"failed"}}
 	tracker.responseReceivedExtraInfo(reqID, lateHeaders)
 	assert.Equal(t, lateHeaders, respRawHeaders(pending))
+	assert.NotContains(t, tracker.requests, reqID)
+}
+
+func TestExtraInfoTracker_LoadingFailedResolvesEveryPendingHop(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tracker := newExtraInfoTracker()
+	reqID := network.RequestID("req-failed-redirect-chain")
+
+	// A failed redirect chain: two hops share one requestId and neither
+	// ExtraInfo event has arrived when loadingFailed lands. The backstop
+	// must resolve every hop, not just the first one.
+	hop1Req, hop1Resp := newTrackedRequestResponse(ctx)
+	hop2Req, hop2Resp := newTrackedRequestResponse(ctx)
+	tracker.processResponse(reqID, hop1Resp, true)
+	tracker.processResponse(reqID, hop2Resp, true)
+
+	tracker.loadingFailed(reqID)
+
+	for _, ch := range []chan struct{}{
+		hop1Req.rawHeadersCh, hop1Resp.rawHeadersCh, hop2Req.rawHeadersCh, hop2Resp.rawHeadersCh,
+	} {
+		assert.True(t, rawHeadersResolved(ch))
+	}
+	// The backstop unblocks readers without inventing raw headers.
+	assert.Nil(t, reqRawHeaders(hop1Req))
+	assert.Nil(t, respRawHeaders(hop1Resp))
+	assert.Nil(t, reqRawHeaders(hop2Req))
+	assert.Nil(t, respRawHeaders(hop2Resp))
+	// Both hops still miss their response ExtraInfo, so the entry survives.
+	assert.Contains(t, tracker.requests, reqID)
+
+	// Late ExtraInfo events still pair by index, and once every hop is
+	// paired the entry is dropped.
+	tracker.responseReceivedExtraInfo(reqID, map[string][]string{"X-Late": {"1"}})
+	tracker.responseReceivedExtraInfo(reqID, map[string][]string{"X-Late": {"2"}})
+	assert.Equal(t, map[string][]string{"X-Late": {"1"}}, respRawHeaders(hop1Resp))
+	assert.Equal(t, map[string][]string{"X-Late": {"2"}}, respRawHeaders(hop2Resp))
 	assert.NotContains(t, tracker.requests, reqID)
 }
 
