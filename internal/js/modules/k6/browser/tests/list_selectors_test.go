@@ -1,0 +1,212 @@
+// practically none of this work on windows
+//go:build !windows
+
+package tests
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/grafana/sobek"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPageListSelectors(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t, withFileServer())
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+
+	// For each entry, resolve both the raw selector and the locator code, and
+	// record the data-check marker of the element they find.
+	got := tb.vu.RunPromise(t, `
+		const page = await browser.newPage();
+		await page.goto('%s');
+
+		const resolve = async (loc) => {
+			const count = await loc.count();
+			return { count, check: count ? await loc.first().getAttribute('data-check') : '' };
+		};
+		const result = {};
+		for (const kind of ['interactive', 'content', 'all']) {
+			result[kind] = [];
+			for (const e of await page.listSelectors({ kind })) {
+				const viaSelector = await resolve(page.locator(e.selector));
+				const viaLocator = await resolve(new Function('page', 'return ' + e.locator)(page));
+				result[kind].push({ ...e, keys: Object.keys(e), viaSelector, viaLocator });
+			}
+		}
+		result.defaultKind = (await page.listSelectors()).map((e) => e.selector);
+		try {
+			await page.listSelectors({ kind: 'nope' });
+		} catch (e) {
+			result.badKindError = String(e);
+		}
+		return JSON.stringify(result);
+	`, tb.staticURL("list_selectors.html"))
+	require.Equal(t, sobek.PromiseStateFulfilled, got.State(), "%v", got.Result())
+
+	type resolved struct {
+		Count int    `json:"count"`
+		Check string `json:"check"`
+	}
+	type entry struct {
+		Kind        string   `json:"kind"`
+		Role        string   `json:"role"`
+		Name        string   `json:"name"`
+		Checked     any      `json:"checked"`
+		Locator     string   `json:"locator"`
+		Selector    string   `json:"selector"`
+		Keys        []string `json:"keys"`
+		ViaSelector resolved `json:"viaSelector"`
+		ViaLocator  resolved `json:"viaLocator"`
+	}
+	var result struct {
+		Interactive  []entry  `json:"interactive"`
+		Content      []entry  `json:"content"`
+		All          []entry  `json:"all"`
+		DefaultKind  []string `json:"defaultKind"`
+		BadKindError string   `json:"badKindError"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got.Result().String()), &result))
+
+	marks := func(entries []entry) []string {
+		var marks []string
+		for _, e := range entries {
+			assert.Equal(t, 1, e.ViaSelector.Count, "selector %s", e.Selector)
+			assert.Equal(t, e.ViaSelector, e.ViaLocator, "locator %s", e.Locator)
+			// The fields are always in the same order, without the optional
+			// ones that don't apply.
+			keys := []string{"kind", "role", "name"}
+			if e.Checked != nil {
+				keys = append(keys, "checked")
+			}
+			keys = append(keys, "locator", "selector")
+			assert.Equal(t, keys, e.Keys, "fields of %s", e.Selector)
+			marks = append(marks, e.ViaSelector.Check)
+		}
+		return marks
+	}
+	// A label with its own pointer cursor isn't listed, only its control.
+	interactive := []string{
+		"email", "search", "remember", "subscribe", "select-all", "size", "notes", "dark-mode",
+		"sign-in", "help", "add-margherita", "add-pepperoni",
+		"apostrophe", "quotes", "chevrons", "backslash", "percent", "tab", "promo", "editor",
+	}
+	content := []string{"heading", "paragraph", "logo", "cart-total", "status", "margherita", "pepperoni", "cell"}
+	assert.Equal(t, interactive, marks(result.Interactive))
+	assert.Equal(t, content, marks(result.Content))
+	assert.Equal(t, []string{
+		"heading", "paragraph", "logo", "email", "search", "remember", "subscribe", "select-all",
+		"size", "notes", "dark-mode", "sign-in", "help", "cart-total", "status", "margherita", "add-margherita",
+		"pepperoni", "add-pepperoni", "apostrophe", "quotes", "chevrons", "backslash", "percent", "tab",
+		"promo", "editor", "cell",
+	}, marks(result.All))
+
+	byCheck := make(map[string]entry)
+	for _, e := range result.All {
+		byCheck[e.ViaSelector.Check] = e
+	}
+	for _, check := range content {
+		assert.Equal(t, "content", byCheck[check].Kind, check)
+	}
+	for _, check := range interactive {
+		assert.Equal(t, "interactive", byCheck[check].Kind, check)
+	}
+
+	signIn := byCheck["sign-in"]
+	assert.Equal(t, "button", signIn.Role)
+	assert.Equal(t, "Sign in", signIn.Name)
+	assert.Equal(t, "page.getByRole('button', { name: 'Sign in' })", signIn.Locator)
+	assert.Equal(t, `internal:role=button[name="Sign in"i]`, signIn.Selector)
+	assert.Nil(t, signIn.Checked)
+	assert.Equal(t, "page.getByRole('link', { name: 'Help' })", byCheck["help"].Locator)
+	assert.Equal(t, "page.getByRole('textbox', { name: 'Email' })", byCheck["email"].Locator)
+	assert.Equal(t, "page.getByRole('heading', { name: 'Pizza shop' })", byCheck["heading"].Locator)
+	assert.Equal(t, "page.getByTestId('cart-total')", byCheck["cart-total"].Locator)
+
+	assert.Equal(t, false, byCheck["remember"].Checked)
+	assert.Equal(t, true, byCheck["subscribe"].Checked)
+	assert.Equal(t, "mixed", byCheck["select-all"].Checked)
+	assert.Equal(t, "Remember me", byCheck["remember"].Name)
+
+	assert.Empty(t, byCheck["promo"].Role)
+	assert.Empty(t, byCheck["promo"].Name)
+
+	// Names that need escaping in selectors and in locator code. The loop
+	// above checks that both find the element.
+	for check, name := range map[string]string{
+		"apostrophe": "Don't stop",
+		"quotes":     `Say "hi"`,
+		"chevrons":   "a >> b",
+		"backslash":  `back\slash`,
+		"percent":    "50% off (today)",
+		"tab":        "tab and spaces",
+	} {
+		assert.Equal(t, name, byCheck[check].Name, check)
+	}
+
+	var interactiveSelectors []string
+	for _, e := range result.Interactive {
+		interactiveSelectors = append(interactiveSelectors, e.Selector)
+	}
+	assert.Equal(t, interactiveSelectors, result.DefaultKind, "the default kind is interactive")
+	assert.Contains(t, result.BadKindError, "kind")
+}
+
+// Listing items that share a name mustn't re-run the same queries for every
+// item: the DOM queries should grow in step with the number of items.
+func TestPageListSelectorsRepeatedNames(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+
+	got := tb.vu.RunPromise(t, `
+		// Counts the DOM queries that listing n items takes, each with an
+		// "Add" button. A new context each time, so that counters don't stack.
+		const list = async (n) => {
+			const context = await browser.newContext();
+			const page = await context.newPage();
+			let items = '';
+			for (let i = 0; i < n; i++) {
+				items += '<li><span>Item ' + i + '</span><button>Add</button></li>';
+			}
+			await page.setContent('<ul>' + items + '</ul>');
+			await page.evaluate(() => {
+				window.queries = 0;
+				for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype]) {
+					const querySelectorAll = proto.querySelectorAll;
+					proto.querySelectorAll = function (...args) {
+						window.queries++;
+						return querySelectorAll.apply(this, args);
+					};
+				}
+			});
+			const entries = await page.listSelectors();
+			const queries = await page.evaluate(() => window.queries);
+			await context.close();
+			return { entries: entries.length, queries };
+		};
+		return JSON.stringify([await list(20), await list(80)]);
+	`)
+	require.Equal(t, sobek.PromiseStateFulfilled, got.State(), "%v", got.Result())
+
+	var result []struct {
+		Entries int `json:"entries"`
+		Queries int `json:"queries"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got.Result().String()), &result))
+
+	small, big := result[0], result[1]
+	assert.Equal(t, 20, small.Entries)
+	assert.Equal(t, 80, big.Entries)
+	require.Positive(t, small.Queries, "the listing should query the page")
+	// Four times the items: about four times the queries. Re-running the
+	// queries for each item took about ten times as many.
+	assert.LessOrEqual(t, big.Queries, 5*small.Queries,
+		"four times the items took %d queries instead of %d", big.Queries, small.Queries)
+}

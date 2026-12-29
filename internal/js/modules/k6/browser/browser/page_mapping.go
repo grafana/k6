@@ -342,6 +342,12 @@ func mapPage(vu moduleVU, p *common.Page) mapping { //nolint:gocognit,cyclop
 			}), nil
 		}),
 		"keyboard": newKeyboardMapping(vu, p.GetKeyboard()),
+		"listSelectors": passiveCall(func(opts sobek.Value) *sobek.Promise {
+			kind := parseListSelectorsKind(rt, opts)
+			return listSelectorsPromise(vu, func() ([]common.ListSelectorsEntry, error) {
+				return p.ListSelectors(kind) //nolint:wrapcheck
+			})
+		}),
 		"locator": passiveCall(func(selector string, opts sobek.Value) *sobek.Object {
 			ml := mapLocator(vu, p.Locator(selector, parseLocatorOptions(rt, opts)))
 			return rt.ToValue(ml).ToObject(rt)
@@ -1302,4 +1308,69 @@ func parsePageScreenshotOptions(rt *sobek.Runtime, opts sobek.Value) (*common.Pa
 	}
 
 	return popts, nil
+}
+
+// parseListSelectorsKind returns the kind option of listSelectors, or "" if it
+// isn't set.
+func parseListSelectorsKind(rt *sobek.Runtime, opts sobek.Value) string {
+	if k6common.IsNullish(opts) {
+		return ""
+	}
+	kind := opts.ToObject(rt).Get("kind")
+	if k6common.IsNullish(kind) {
+		return ""
+	}
+	return kind.String()
+}
+
+// listSelectorsPromise returns a promise of the entries that list returns.
+// Each entry becomes an object with its fields in the same order, leaving out
+// the optional fields that don't apply to it.
+func listSelectorsPromise(vu moduleVU, list func() ([]common.ListSelectorsEntry, error)) *sobek.Promise {
+	p, resolve, reject := vu.Runtime().NewPromise()
+	callback := vu.RegisterCallback()
+	go func() {
+		entries, err := list()
+		callback(func() error {
+			if err != nil {
+				return reject(k6ext.BrowserError(err))
+			}
+			values, err := listSelectorsEntriesToSobek(vu.Runtime(), entries)
+			if err != nil {
+				return reject(k6ext.BrowserError(err))
+			}
+			return resolve(values)
+		})
+	}()
+	return p
+}
+
+// listSelectorsEntriesToSobek turns entries into an array of JS objects. Go
+// maps don't keep their order, so it sets each field in turn.
+func listSelectorsEntriesToSobek(rt *sobek.Runtime, entries []common.ListSelectorsEntry) (*sobek.Object, error) {
+	values := make([]any, len(entries))
+	for i, e := range entries {
+		obj := rt.NewObject()
+		fields := []struct {
+			name  string
+			value any
+		}{
+			{"kind", e.Kind},
+			{"role", e.Role},
+			{"name", e.Name},
+			{"checked", e.Checked},
+			{"locator", e.Locator},
+			{"selector", e.Selector},
+		}
+		for _, f := range fields {
+			if f.value == nil {
+				continue
+			}
+			if err := obj.Set(f.name, f.value); err != nil {
+				return nil, fmt.Errorf("setting %s of a listSelectors entry: %w", f.name, err)
+			}
+		}
+		values[i] = obj
+	}
+	return rt.NewArray(values...), nil
 }
