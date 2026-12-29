@@ -252,8 +252,9 @@ type Page struct {
 	jsEnabled bool
 
 	// protects from race between:
+	// - Page.Close->Page.didClose
 	// - Browser.initEvents.onDetachedFromTarget->Page.didClose
-	// - FrameSession.initEvents.onFrameDetached->FrameManager.frameDetached.removeFramesRecursively->Page.IsClosed
+	// - Page.IsClosed
 	closedMu sync.RWMutex
 	closed   bool
 
@@ -1048,6 +1049,10 @@ func (p *Page) Close() error {
 			// we're waiting for the response to come back from the browser
 			// for this current command (it's racey).
 			closeErrs = append(closeErrs, fmt.Errorf("closing a page: %w", err))
+		} else {
+			// The browser has closed the target. Mark the page as closed now, instead of waiting
+			// for target.EventDetachedFromTarget to be handled, which can happen after we return.
+			p.didClose()
 		}
 
 		// Start the teardown of the page's resources (FrameSessions, NetworkManagers, etc)
