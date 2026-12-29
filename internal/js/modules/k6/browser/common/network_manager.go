@@ -102,6 +102,7 @@ func NewNetworkManager(
 	fm *FrameManager,
 	parent *NetworkManager,
 	ei eventInterceptor,
+	logger *log.Logger,
 ) (*NetworkManager, error) {
 	vu := k6ext.GetVU(ctx)
 	state := vu.State()
@@ -111,12 +112,14 @@ func NewNetworkManager(
 		return nil, fmt.Errorf("newResolver(%+v): %w", state.Options.DNS, err)
 	}
 
+	if logger == nil {
+		logger = log.New(state.Logger, GetIterationID(ctx))
+	}
+
 	m := NetworkManager{
-		BaseEventEmitter: NewBaseEventEmitter(ctx),
-		ctx:              ctx,
-		// TODO: Pass an internal logger instead of basing it on k6's logger?
-		// See https://go.k6.io/k6/v2/js/modules/k6/browser/issues/54
-		logger:                        log.New(state.Logger, GetIterationID(ctx)),
+		BaseEventEmitter:              NewBaseEventEmitter(ctx),
+		ctx:                           ctx,
+		logger:                        logger,
 		session:                       s,
 		parent:                        parent,
 		frameManager:                  fm,
@@ -402,7 +405,7 @@ func handleURLTag(mi eventInterceptor, url string, method string, tags *k6metric
 func (m *NetworkManager) handleRequestRedirect(
 	req *Request, redirectResponse *network.Response, hasExtraInfo bool, timestamp cdp.MonotonicTime,
 ) {
-	resp := NewHTTPResponse(m.ctx, req, redirectResponse, timestamp)
+	resp := NewHTTPResponse(m.ctx, m.logger, req, redirectResponse, timestamp)
 	m.extraInfoTracker.processResponse(req.requestID, resp, hasExtraInfo)
 	req.responseMu.Lock()
 	req.response = resp
@@ -867,7 +870,7 @@ func (m *NetworkManager) onResponseReceived(event *network.EventResponseReceived
 	if !ok {
 		return
 	}
-	resp := NewHTTPResponse(m.ctx, req, event.Response, event.Timestamp)
+	resp := NewHTTPResponse(m.ctx, m.logger, req, event.Response, event.Timestamp)
 	m.extraInfoTracker.processResponse(event.RequestID, resp, event.HasExtraInfo)
 	req.responseMu.Lock()
 	req.response = resp

@@ -105,7 +105,7 @@ func TestResponse(t *testing.T) {
 	req := &Request{
 		offset: 0,
 	}
-	res := NewHTTPResponse(vu.Context(), req, &network.Response{
+	res := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req, &network.Response{
 		URL:     "https://test/post",
 		Headers: network.Headers(headers),
 	}, ts)
@@ -136,7 +136,7 @@ func TestResponseHeaderValuesExtraInfo(t *testing.T) {
 	req := &Request{
 		offset: 0,
 	}
-	res := NewHTTPResponse(vu.Context(), req, &network.Response{
+	res := NewHTTPResponse(vu.Context(), log.NewNullLogger(), req, &network.Response{
 		URL:     "https://test/post",
 		Headers: network.Headers(map[string]any{"content-type": "text/plain"}),
 	}, ts)

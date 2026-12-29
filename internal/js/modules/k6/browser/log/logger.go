@@ -28,7 +28,10 @@ func NewNullLogger() *Logger {
 	return New(log, "")
 }
 
-// New creates a new logger.
+// New creates a new logger. When logger is a *logrus.Logger, it is cloned so
+// browser-specific configuration does not mutate the parent logger; logger's
+// output writer must be concurrency-safe if parent and browser loggers write
+// concurrently (as k6's CLI *console.Writer and io.Discard are).
 func New(logger logrus.FieldLogger, iterID string) *Logger {
 	ll := &Logger{
 		Logger: logrus.New(),
@@ -40,10 +43,35 @@ func New(logger logrus.FieldLogger, iterID string) *Logger {
 	} else if l, ok := logger.(*logrus.Logger); !ok { //nolint:forbidigo
 		ll.Warnf("Logger", "invalid logger type %T, using default", logger)
 	} else {
-		ll.Logger = l
+		ll.Logger = cloneLogger(l)
 	}
 
 	return ll
+}
+
+// cloneLogger returns an isolated copy of src so browser-specific mutations
+// (SetLevel, ReportCaller, AddHook) do not alter k6's shared logger, while
+// preserving output, formatter, level, and hooks attached before New.
+//
+// Because logrus.Logger.mu is unexported, the returned logger shares src.Out
+// without a shared mutex; src.Out must be concurrency-safe if parent and
+// cloned loggers write concurrently. Fields are read without locking src.mu,
+// so src must be configured before New is called (as k6 does).
+func cloneLogger(src *logrus.Logger) *logrus.Logger { //nolint:forbidigo
+	hooks := make(logrus.LevelHooks, len(src.Hooks))
+	for level, levelHooks := range src.Hooks {
+		hooks[level] = append([]logrus.Hook(nil), levelHooks...)
+	}
+
+	return &logrus.Logger{ //nolint:forbidigo
+		Out:          src.Out,
+		Hooks:        hooks,
+		Formatter:    src.Formatter,
+		ReportCaller: src.ReportCaller,
+		Level:        src.GetLevel(),
+		ExitFunc:     src.ExitFunc,
+		BufferPool:   src.BufferPool,
+	}
 }
 
 // Tracef logs a trace message.
@@ -104,10 +132,6 @@ func (l *Logger) Logf(level logrus.Level, category string, msg string, args ...a
 		fields["iteration_id"] = l.iterID
 	}
 	entry := l.WithFields(fields)
-	if l.GetLevel() < level {
-		entry.Printf(msg, args...)
-		return
-	}
 	entry.Logf(level, msg, args...)
 }
 
@@ -152,12 +176,16 @@ func (l *Logger) ReportCaller() {
 }
 
 // SetCategoryFilter enables filtering logs by the filter regex.
-func (l *Logger) SetCategoryFilter(filter string) (err error) {
+func (l *Logger) SetCategoryFilter(filter string) error {
 	if filter == "" {
 		return nil
 	}
-	if l.categoryFilter, err = regexp.Compile(filter); err != nil {
+	re, err := regexp.Compile(filter)
+	if err != nil {
 		return fmt.Errorf("invalid category filter %q: %w", filter, err)
 	}
+	l.mu.Lock()
+	l.categoryFilter = re
+	l.mu.Unlock()
 	return nil
 }
