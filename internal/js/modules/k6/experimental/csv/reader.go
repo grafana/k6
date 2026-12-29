@@ -1,6 +1,8 @@
 package csv
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -8,6 +10,14 @@ import (
 
 	"go.k6.io/k6/v2/internal/js/modules/k6/data"
 )
+
+// utf8BOM is the byte order mark that some tools prepend to UTF-8 encoded files.
+const utf8BOM = "\xEF\xBB\xBF"
+
+// errReader is an io.Reader that always fails with the given error.
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // Reader is a CSV reader.
 //
@@ -28,7 +38,8 @@ type Reader struct {
 
 // NewReaderFrom creates a new CSV reader from the provided io.Reader.
 //
-// It will check whether the first line should be skipped and consume it if necessary.
+// It will skip a leading UTF-8 byte order mark, if any.
+// It will also check whether the first line should be skipped and consume it if necessary.
 // It will also check whether the reader should start from a specific line and skip lines until that line is reached.
 // We perform these operations here to avoid having to do them in the Read method.
 //
@@ -47,7 +58,19 @@ func NewReaderFrom(r io.Reader, options options) (*Reader, error) {
 		options.Delimiter = ','
 	}
 
-	csvParser := csv.NewReader(r)
+	// Peek consumes a read error that happens before a BOM-sized prefix is available,
+	// so such an error is replayed after the prefix to reach the csv parser.
+	buffered := bufio.NewReader(r)
+	var src io.Reader = buffered
+	head, peekErr := buffered.Peek(len(utf8BOM))
+	switch {
+	case string(head) == utf8BOM:
+		_, _ = buffered.Discard(len(utf8BOM))
+	case peekErr != nil:
+		src = io.MultiReader(bytes.NewReader(head), errReader{peekErr})
+	}
+
+	csvParser := csv.NewReader(src)
 	csvParser.Comma = options.Delimiter
 
 	reader := &Reader{
