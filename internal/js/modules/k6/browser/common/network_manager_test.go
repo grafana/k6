@@ -319,6 +319,180 @@ func TestNetworkManagerEmitRequestResponseMetricsTimingSkew(t *testing.T) {
 	}
 }
 
+func newTimingRequest(
+	t *testing.T, ts cdp.MonotonicTime, wall cdp.TimeSinceEpoch,
+) (*NetworkManager, *Request, *resourceTiming) {
+	t.Helper()
+
+	nm, _ := newTestNetworkManager(t, k6lib.Options{})
+	nm.extraInfoTracker = newExtraInfoTracker()
+	nm.customMetrics = k6ext.RegisterCustomMetrics(k6metrics.NewRegistry())
+	page := &Page{eventHandlers: make(map[PageEventName][]pageEventHandlerRecord)}
+	nm.eventInterceptor = page
+
+	var req *Request
+	var pending *resourceTiming
+	require.NoError(t, page.On(PageEventRequest, func(e PageEvent) error {
+		req = e.Request
+		pending = req.Timing()
+		return nil
+	}))
+	nm.onRequestWillBeSent(&network.EventRequestWillBeSent{
+		RequestID: "req",
+		Request:   &network.Request{URL: "https://example.test/script.js"},
+		Type:      network.ResourceTypeScript,
+		Initiator: &network.Initiator{},
+		Timestamp: ts,
+		WallTime:  wall,
+	})
+	require.NotNil(t, req)
+	require.NotNil(t, pending)
+	return nm, req, pending
+}
+
+func TestRequestTiming(t *testing.T) {
+	t.Parallel()
+
+	nm, req, pending := newTimingRequest(t, 10.25, 1_700_000_000.5)
+	require.Equal(t, &resourceTiming{
+		StartTime:         1_700_000_000_500,
+		DomainLookupStart: -1, DomainLookupEnd: -1,
+		ConnectStart: -1, SecureConnectionStart: -1, ConnectEnd: -1,
+		RequestStart: -1, ResponseStart: -1, ResponseEnd: -1,
+	}, pending)
+
+	nm.onResponseReceived(&network.EventResponseReceived{
+		RequestID: "req",
+		Response: &network.Response{Timing: &network.ResourceTiming{
+			RequestTime: 10.375, DNSStart: 1, DNSEnd: 2, ConnectStart: 3, SslStart: 4,
+			ConnectEnd: 5, SendStart: 6, ReceiveHeadersEnd: 7,
+		}},
+	})
+	received := req.Timing()
+	require.Equal(t, &resourceTiming{
+		StartTime:         1_700_000_000_625,
+		DomainLookupStart: 1, DomainLookupEnd: 2,
+		ConnectStart: 3, SecureConnectionStart: 4, ConnectEnd: 5,
+		RequestStart: 6, ResponseStart: 7, ResponseEnd: -1,
+	}, received)
+
+	nm.onLoadingFinished(&network.EventLoadingFinished{RequestID: "req", Timestamp: 10.5})
+	nm.wg.Wait()
+	assert.Equal(t, 250.0, req.Timing().ResponseEnd)
+	assert.Equal(t, -1.0, pending.RequestStart)
+	assert.Equal(t, -1.0, received.ResponseEnd)
+}
+
+func TestRequestTimingMemoryCache(t *testing.T) {
+	t.Parallel()
+
+	nm, req, pending := newTimingRequest(t, 827411.649433, 1798584379.08542)
+	nm.onRequestServedFromCache(&network.EventRequestServedFromCache{RequestID: "req"})
+	// Chromium repeats the original load's timing on a memory cache hit.
+	nm.onResponseReceived(&network.EventResponseReceived{
+		RequestID: "req",
+		Response: &network.Response{Timing: &network.ResourceTiming{
+			RequestTime: 827409.991154, SendStart: 0.238, ReceiveHeadersEnd: 1.435,
+		}},
+	})
+	assert.Equal(t, pending, req.Timing())
+	nm.onLoadingFinished(&network.EventLoadingFinished{RequestID: "req", Timestamp: 827411.649495})
+	nm.wg.Wait()
+
+	got := req.Timing()
+	assert.InDelta(t, 1798584379085.42, got.StartTime, 0.001)
+	assert.Equal(t, -1.0, got.RequestStart)
+	assert.InDelta(t, 0.062, got.ResponseEnd, 0.00001)
+	assert.Equal(t, got.ResponseEnd, got.ResponseStart)
+}
+
+func TestRequestTimingDiskCache(t *testing.T) {
+	t.Parallel()
+
+	nm, req, _ := newTimingRequest(t, 828184.374129, 1798585151.814923)
+	nm.onResponseReceived(&network.EventResponseReceived{
+		RequestID: "req",
+		Response: &network.Response{FromDiskCache: true, Timing: &network.ResourceTiming{
+			RequestTime: 828184.374432, SendStart: 0.059, ReceiveHeadersEnd: 0.1,
+		}},
+	})
+	nm.onLoadingFinished(&network.EventLoadingFinished{RequestID: "req", Timestamp: 828184.374691})
+	nm.wg.Wait()
+
+	got := req.Timing()
+	assert.InDelta(t, 1798585151815.226, got.StartTime, 0.001)
+	assert.Equal(t, 0.059, got.RequestStart)
+	assert.Equal(t, 0.1, got.ResponseStart)
+	assert.InDelta(t, 0.562, got.ResponseEnd, 0.00001)
+}
+
+func TestRequestTimingFailureBeforeHeaders(t *testing.T) {
+	t.Parallel()
+
+	nm, req, pending := newTimingRequest(t, 10.25, 1_700_000_000.5)
+	nm.onLoadingFailed(&network.EventLoadingFailed{RequestID: "req", Timestamp: 10.5})
+	nm.wg.Wait()
+	got := req.Timing()
+	assert.Equal(t, pending, got)
+	assert.Equal(t, -1.0, got.ResponseEnd)
+}
+
+func TestRequestTimingFailureAfterHeaders(t *testing.T) {
+	t.Parallel()
+
+	nm, req, _ := newTimingRequest(t, 10.25, 1_700_000_000.5)
+	nm.onResponseReceived(&network.EventResponseReceived{
+		RequestID: "req",
+		Response: &network.Response{Timing: &network.ResourceTiming{
+			RequestTime: 10.249, ReceiveHeadersEnd: 1.5,
+		}},
+	})
+	// The requestWillBeSent timestamp is later than the network start.
+	nm.onLoadingFailed(&network.EventLoadingFailed{RequestID: "req", Timestamp: 10.251})
+	nm.wg.Wait()
+	got := req.Timing()
+	assert.Equal(t, 1.5, got.ResponseStart)
+	assert.Equal(t, got.ResponseStart, got.ResponseEnd)
+}
+
+func TestRequestTimingWithoutResourceTiming(t *testing.T) {
+	t.Parallel()
+
+	nm, req, pending := newTimingRequest(t, 10.25, 1_700_000_000.5)
+	nm.onResponseReceived(&network.EventResponseReceived{RequestID: "req", Response: &network.Response{}})
+	assert.Equal(t, pending, req.Timing())
+	nm.onLoadingFailed(&network.EventLoadingFailed{RequestID: "req", Timestamp: 10.5})
+	nm.wg.Wait()
+	got := req.Timing()
+	assert.Equal(t, pending.StartTime, got.StartTime)
+	assert.Equal(t, 250.0, got.ResponseStart)
+	assert.Equal(t, 250.0, got.ResponseEnd)
+}
+
+func TestRequestTimingConcurrent(t *testing.T) {
+	t.Parallel()
+
+	nm, req, pending := newTimingRequest(t, 10.25, 1_700_000_000.5)
+	// Simulate a request handler reading while CDP publishes the cache hit and completion.
+	snapshots := make(chan *resourceTiming, 100)
+	go func() {
+		defer close(snapshots)
+		for range cap(snapshots) {
+			snapshots <- req.Timing()
+		}
+	}()
+	nm.onRequestServedFromCache(&network.EventRequestServedFromCache{RequestID: "req"})
+	nm.onResponseReceived(&network.EventResponseReceived{
+		RequestID: "req", Response: &network.Response{Timing: &network.ResourceTiming{RequestTime: 1}},
+	})
+	nm.onLoadingFinished(&network.EventLoadingFinished{RequestID: "req", Timestamp: 10.5})
+	nm.wg.Wait()
+	finished := req.Timing()
+	for snapshot := range snapshots {
+		assert.Contains(t, []*resourceTiming{pending, finished}, snapshot)
+	}
+}
+
 func TestNetworkManagerMetricsRetainRequestTagsAndMetadata(t *testing.T) {
 	t.Parallel()
 
