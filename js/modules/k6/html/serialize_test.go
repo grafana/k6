@@ -40,6 +40,7 @@ const testSerializeHTML = `
 		<input type="radio" id="radio1" name="radio1" value="some radio" checked="checked" />
 		<input type="radio" id="radio2" name="radio2" checked="checked" />
 		<input type="radio" id="radio3" name="radio3" />
+		<button type="submit" name="action" value="save">Save</button>
 	</form>
 	<footer>This is the footer.</footer>
 </body>

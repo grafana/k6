@@ -201,16 +201,7 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 		requestURL = responseURL.ResolveReference(actionURL)
 	}
 
-	// Set the body based on the form values
-	values := formValues(rt, form)
-
-	// Set the name + value of the submit button
-	submit := form.Find(submitSelector)
-	submitName := submit.Attr("name")
-	submitValue := submit.Val()
-	if submitName != sobek.Undefined() && submitValue != sobek.Undefined() {
-		values[submitName.String()] = submitValue
-	}
+	values := formValues(rt, html.SerializeForm(form, submitSelector))
 
 	// Set the values supplied in the arguments, overriding automatically set values
 	maps.Copy(values, fields)
@@ -233,9 +224,9 @@ func (res *Response) SubmitForm(args ...sobek.Value) (*Response, error) {
 
 // formValues returns the values of the form's controls by name. A name with more than one value,
 // from controls that share it or from a select with several selected options, holds an array.
-func formValues(rt *sobek.Runtime, form html.Selection) map[string]sobek.Value {
+func formValues(rt *sobek.Runtime, fields []html.FormValue) map[string]sobek.Value {
 	byName := make(map[string][]any)
-	for _, field := range form.SerializeArray() {
+	for _, field := range fields {
 		for _, v := range splitValue(rt, field.Value) {
 			byName[field.Name] = append(byName[field.Name], v.Export())
 		}

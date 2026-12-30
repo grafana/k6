@@ -93,8 +93,10 @@ func repeatedNamesFormHandler(method string) http.HandlerFunc {
 		_, _ = fmt.Fprintf(w, `
 		<form method="%s" action="/echoform">
 			<input type="checkbox" name="topping" value="bacon" checked>
+			<button type="submit" name="topping" value="mushroom">Add mushroom</button>
 			<input type="checkbox" name="topping" value="cheese">
 			<input type="checkbox" name="topping" value="onion" checked>
+			<input type="submit" name="topping" value="pepper" id="pepper">
 			<select name="size" multiple>
 				<option selected>small</option>
 				<option selected>large</option>
@@ -422,6 +424,18 @@ func TestResponse(t *testing.T) {
 		t.Run("repeatedNames", func(t *testing.T) {
 			for _, method := range []string{"get", "post"} {
 				v, err := rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm().body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=mushroom&topping=onion", v.String(), method)
+
+				v, err = rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm({
+					submitSelector: "#pepper",
+				}).body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=onion&topping=pepper", v.String(), method)
+
+				v, err = rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm({
+					submitSelector: "#none",
+				}).body`))
 				require.NoError(t, err)
 				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=onion", v.String(), method)
 
