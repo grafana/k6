@@ -1,10 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package otlpmetricgrpc // import "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+package otlpmetricgrpc
 
 import (
-	"fmt"
+	"errors"
 	"time"
 
 	"google.golang.org/grpc"
@@ -114,16 +114,19 @@ func WithReconnectionPeriod(rp time.Duration) Option {
 }
 
 func compressorToCompression(compressor string) oconf.Compression {
-	if compressor == "gzip" {
+	switch compressor {
+	case "gzip":
 		return oconf.GzipCompression
+	case "none", "":
+		return oconf.NoCompression
 	}
 
-	otel.Handle(fmt.Errorf("invalid compression type: '%s', using no compression as default", compressor))
+	otel.Handle(errors.New("invalid compression type, using no compression as default"))
 	return oconf.NoCompression
 }
 
 // WithCompressor sets the compressor the gRPC client uses.
-// Supported compressor values: "gzip".
+// Supported compressor values: "gzip" and "none".
 //
 // If the OTEL_EXPORTER_OTLP_COMPRESSION or
 // OTEL_EXPORTER_OTLP_METRICS_COMPRESSION environment variable is set, and
@@ -229,6 +232,16 @@ func WithGRPCConn(conn *grpc.ClientConn) Option {
 // passed, a timeout of 10 seconds will be used.
 func WithTimeout(duration time.Duration) Option {
 	return wrappedOption{oconf.WithTimeout(duration)}
+}
+
+// WithMaxRequestSize sets the maximum size, in bytes, of a serialized export
+// request, before compression, that the exporter will send.
+//
+// If size is less than or equal to zero, no request-size limit is applied.
+// Disabling the limit is not recommended because it can lead to excessive
+// resource consumption or abuse.
+func WithMaxRequestSize(size int) Option {
+	return wrappedOption{oconf.WithMaxRequestSize(size)}
 }
 
 // WithRetry sets the retry policy for transient retryable errors that are
