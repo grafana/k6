@@ -9,6 +9,48 @@ import (
 	"go.k6.io/k6/v2/internal/js/modules/k6/browser/common"
 )
 
+func TestLocatorSetInputFiles(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+	defer tb.vu.EndIteration(t)
+
+	got := tb.vu.RunPromise(t, `
+		const page = await browser.newPage();
+		await page.setContent('<input type="file" multiple>');
+		const input = page.locator('input');
+		const a = { name: 'a.txt', mimetype: 'text/plain', buffer: 'YQ==' };
+		const b = { name: 'b.txt', mimetype: 'text/plain', buffer: 'Yg==' };
+
+		await input.setInputFiles(a);
+		const single = await input.evaluate(el => [el.files[0].name, el.files[0].type]);
+		await input.setInputFiles([a, b], { timeout: 5000 });
+		const multiple = await input.evaluate(el => Array.from(el.files, file => file.name));
+		await input.setInputFiles([]);
+		const cleared = await input.evaluate(el => el.files.length === 0);
+		return [single, multiple, cleared];
+	`)
+	require.Equal(t, []any{[]any{"a.txt", "text/plain"}, []any{"a.txt", "b.txt"}, true}, got.Result().Export())
+}
+
+func TestLocatorSetInputFilesIsStrict(t *testing.T) {
+	t.Parallel()
+
+	tb := newTestBrowser(t)
+	tb.vu.ActivateVU()
+	tb.vu.StartIteration(t)
+	defer tb.vu.EndIteration(t)
+
+	_, err := tb.vu.RunAsync(t, `
+		const page = await browser.newPage();
+		await page.setContent('<input type="file"><input type="file">');
+		await page.locator('input').setInputFiles([], { strict: false });
+	`)
+	require.ErrorContains(t, err, "strict mode violation")
+}
+
 // TestSetInputFiles tests the SetInputFiles function.
 func TestSetInputFiles(t *testing.T) {
 	t.Parallel()

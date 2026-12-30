@@ -830,6 +830,7 @@ type locatorAPI interface { //nolint:interfacebloat
 	Last() *common.Locator
 	Nth(nth int) *common.Locator
 	SelectOption(values sobek.Value, opts sobek.Value) ([]string, error)
+	SetInputFiles(files sobek.Value, opts sobek.Value) error
 	Or(locator *common.Locator) (*common.Locator, error)
 	Press(key string, opts sobek.Value) error
 	PressSequentially(text string, opts sobek.Value) error

@@ -33,6 +33,10 @@ func TestMapTestErrorToNotifyCode(t *testing.T) {
 		{"AbortedByOutput → 8034", abortErr(errext.AbortedByOutput, "cloud push failed"), false, 8034, "cloud"},
 		{"AbortedByTimeout → 8034", abortErr(errext.AbortedByTimeout, "timeout"), false, 8034, "timeout"},
 		{"AbortedByThreshold → 8036", abortErr(errext.AbortedByThreshold, "threshold crossed"), false, 8036, "threshold"},
+		{
+			"AbortedByDependency → 8034, not the 8036 that means the script aborted itself",
+			abortErr(errext.AbortedByDependency, "remote browser unreachable"), false, 8034, "browser",
+		},
 		{"AbortedByThresholdsAfterTestEnd → nil (test completed)", abortErr(errext.AbortedByThresholdsAfterTestEnd, "post-end"), true, 0, ""},
 		{"generic error → 0 (Unknown)", errors.New("something else"), false, 0, "something else"},
 	}

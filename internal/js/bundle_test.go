@@ -848,6 +848,7 @@ func TestBundleInstantiate(t *testing.T) {
 			export let options = {
 				vus: 5,
 				teardownTimeout: '1s',
+				cloud: { name: 'my test' },
 			};
 			let val = true;
 			export default function() { return val; }
@@ -862,6 +863,8 @@ func TestBundleInstantiate(t *testing.T) {
 		require.Equal(t, int64(5), vus)
 		tdt := jsOptions.Get("teardownTimeout").Export()
 		require.Equal(t, "1s", tdt)
+		require.Equal(t, "my test", jsOptions.Get("cloud").ToObject(bi.Runtime).Get("name").String())
+		require.Nil(t, jsOptions.Get("cloud,omitempty"))
 
 		// Ensure options propagate correctly from outside to the script
 		optOrig := b.Options.VUs
