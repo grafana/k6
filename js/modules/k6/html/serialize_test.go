@@ -257,3 +257,25 @@ func TestSerializeTextValues(t *testing.T) {
 		assert.Equal(t, "Fish & Chips", v.String())
 	}
 }
+
+func TestSerializeOptionTextSkipsScript(t *testing.T) {
+	t.Parallel()
+
+	rt := getTestRuntimeWithDoc(t, `
+	<form>
+		<select name="dish">
+			<option selected>Fish <script type="application/json">42</script>&amp; Chips</option>
+		</select>
+	</form>`)
+
+	v, err := rt.RunString(`doc.find("form").serialize()`)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "dish=Fish+%26+Chips", v.String())
+	}
+
+	// The document itself must keep its script.
+	v, err = rt.RunString(`doc.find("option script").size()`)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(1), v.ToInteger())
+	}
+}

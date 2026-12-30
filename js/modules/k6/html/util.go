@@ -46,12 +46,17 @@ func valueOrHTML(s *goquery.Selection) string {
 }
 
 // optionValue returns the value of the first option in s: its value attribute
-// when present, otherwise its text with ASCII whitespace stripped and collapsed,
-// as browsers and jQuery do.
+// when present, otherwise its text, without any script content, with ASCII
+// whitespace stripped and collapsed, as browsers do.
 func optionValue(s *goquery.Selection) string {
 	s = s.First()
 	if val, exists := s.Attr("value"); exists {
 		return val
+	}
+
+	if s.Find("script").Length() > 0 {
+		s = s.Clone()
+		s.Find("script").Remove()
 	}
 
 	return strings.Join(strings.FieldsFunc(s.Text(), isASCIIWhitespace), " ")
