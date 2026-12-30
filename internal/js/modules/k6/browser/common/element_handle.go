@@ -88,7 +88,7 @@ func (h *ElementHandle) boundingBox() (*Rect, error) {
 	width := math.Max(quad[0], math.Max(quad[2], math.Max(quad[4], quad[6]))) - x
 	height := math.Max(quad[1], math.Max(quad[3], math.Max(quad[5], quad[7]))) - y
 
-	position, err := h.frame.position()
+	position, err := h.frame.position(cdp.FrameID(h.session.TargetID()))
 	if err != nil {
 		return nil, fmt.Errorf("getting position of parent frame: %w", err)
 	}
