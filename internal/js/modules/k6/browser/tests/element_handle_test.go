@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"io"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,41 @@ func TestElementHandleBoundingBoxSVG(t *testing.T) {
 	require.NoError(t, err)
 	rect := convert(t, box, &common.Rect{})
 	require.EqualValues(t, bbox, rect)
+}
+
+func TestElementHandleBoundingBoxInFrame(t *testing.T) {
+	t.Parallel()
+
+	const buttonHTML = `<button style="position:absolute; left:400px; top:40px; width:80px; height:100px"
+		onclick="window.clicked = true">Click</button>`
+	tb := newTestBrowser(t, withIFrameContent(buttonHTML, "frame"))
+	p := tb.NewPage(nil)
+	url := tb.url("/iframe")
+
+	// A different site gives the iframe its own Chromium target.
+	for _, pageURL := range []string{url, strings.Replace(url, "127.0.0.1", "localhost", 1)} {
+		tb.GotoPage(p, pageURL)
+		// The content starts at (200, 80), inside the border and padding.
+		_, err := p.Evaluate(`() => {
+			document.querySelector("iframe").style.cssText =
+				"position:absolute; left:195px; top:75px; width:600px; height:240px; border:3px solid; padding:2px";
+		}`)
+		require.NoError(t, err)
+
+		frames := p.MainFrame().ChildFrames()
+		require.Len(t, frames, 1)
+		button, err := frames[0].Query("button", false)
+		require.NoError(t, err)
+		require.NotNil(t, button)
+		box, err := button.BoundingBox()
+		require.NoError(t, err)
+		assert.Equal(t, &common.Rect{X: 600, Y: 120, Width: 80, Height: 100}, box, pageURL)
+
+		require.NoError(t, button.Click(common.NewElementHandleClickOptions(button.Timeout())))
+		clicked, err := frames[0].Evaluate("() => window.clicked === true")
+		require.NoError(t, err)
+		assert.Equal(t, true, clicked, pageURL)
+	}
 }
 
 func TestElementHandleClick(t *testing.T) {

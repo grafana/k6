@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/dom"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/runtime"
 
@@ -375,25 +376,40 @@ func (f *Frame) onLoadingStopped() {
 	//       website never stops performing network requests.
 }
 
-func (f *Frame) position() (*Position, error) {
-	frame, ok := f.manager.getFrameByID(cdp.FrameID(f.page.targetID))
+// position returns the origin of the target viewport in page coordinates.
+func (f *Frame) position(targetID cdp.FrameID) (*Position, error) {
+	if targetID == cdp.FrameID(f.page.targetID) {
+		return &Position{}, nil
+	}
+
+	fs, ok := f.page.getFrameSession(targetID)
 	if !ok {
-		return nil, fmt.Errorf("could not find frame with id %s", f.page.targetID)
-	}
-	if frame == f.page.frameManager.MainFrame() {
-		return &Position{X: 0, Y: 0}, nil
-	}
-	element, err := frame.FrameElement()
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not find frame session for target %s", targetID)
 	}
 
-	box, err := element.BoundingBox()
-	if err != nil {
-		return nil, fmt.Errorf("finding position in frame: %w", err)
+	// DOM.getBoxModel already accounts for frames in the same target. Each
+	// out-of-process frame starts at its owner's content edge, inside the border and padding.
+	var pos Position
+	for ; fs.parent != nil; fs = fs.parent {
+		owner, err := newCommand(dom.GetFrameOwner, dom.GetFrameOwnerParams{
+			FrameID: cdp.FrameID(fs.targetID),
+		}).Result(f.ctx, fs.parent.session)
+		if err != nil {
+			return nil, fmt.Errorf("getting frame owner: %w", err)
+		}
+		box, err := newCommand(dom.GetBoxModel, dom.GetBoxModelParams{
+			BackendNodeID: owner.BackendNodeID,
+		}).Result(f.ctx, fs.parent.session)
+		if err != nil {
+			return nil, fmt.Errorf("getting frame owner box model: %w", err)
+		}
+		if box.Model == nil || len(box.Model.Content) < 2 {
+			return nil, ErrElementNotAttachedToDOM
+		}
+		pos.X += box.Model.Content[0]
+		pos.Y += box.Model.Content[1]
 	}
-
-	return &Position{X: box.X, Y: box.Y}, nil
+	return &pos, nil
 }
 
 func (f *Frame) removeChildFrame(child *Frame) {
