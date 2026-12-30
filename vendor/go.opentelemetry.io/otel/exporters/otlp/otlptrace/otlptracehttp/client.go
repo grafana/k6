@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,17 +29,14 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/counter"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/observ"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/otlpconfig"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/otlpjson"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/retry"
 )
 
-const contentTypeProto = "application/x-protobuf"
-
-// maxResponseBodySize is the maximum number of bytes to read from a response
-// body. It is set to 4 MiB per the OTLP specification recommendation to
-// mitigate excessive memory usage caused by a misconfigured or malicious
-// server. If exceeded, the response is treated as a not-retryable error.
-// This is a variable to allow tests to override it.
-var maxResponseBodySize int64 = 4 * 1024 * 1024
+const (
+	contentTypeProto = "application/x-protobuf"
+	contentTypeJSON  = "application/json"
+)
 
 var gzPool = sync.Pool{
 	New: func() any {
@@ -66,13 +65,14 @@ var ourTransport = &http.Transport{
 var errInsecureEndpointWithTLS = errors.New("insecure HTTP endpoint cannot use TLS client configuration")
 
 type client struct {
-	name        string
-	cfg         otlpconfig.SignalConfig
-	generalCfg  otlpconfig.Config
-	requestFunc retry.RequestFunc
-	client      *http.Client
-	stopCh      chan struct{}
-	stopOnce    sync.Once
+	name          string
+	cfg           otlpconfig.SignalConfig
+	generalCfg    otlpconfig.Config
+	requestFunc   retry.RequestFunc
+	client        *http.Client
+	exportTimeout time.Duration
+	stopCh        chan struct{}
+	stopOnce      sync.Once
 
 	instID int64
 	inst   *observ.Instrumentation
@@ -85,11 +85,14 @@ func NewClient(opts ...Option) otlptrace.Client {
 	cfg := otlpconfig.NewHTTPConfig(asHTTPOptions(opts)...)
 
 	httpClient := cfg.Traces.HTTPClient
-
+	var exportTimeout time.Duration
 	if httpClient == nil {
+		// WithHTTPClient takes precedence over WithTimeout, so the exporter
+		// timeout is applied only for the client constructed here.
+		exportTimeout = cfg.Traces.Timeout
 		httpClient = &http.Client{
 			Transport: ourTransport,
-			Timeout:   cfg.Traces.Timeout,
+			Timeout:   exportTimeout,
 		}
 
 		if cfg.Traces.TLSCfg != nil || cfg.Traces.Proxy != nil {
@@ -107,13 +110,14 @@ func NewClient(opts ...Option) otlptrace.Client {
 
 	stopCh := make(chan struct{})
 	return &client{
-		name:        "traces",
-		cfg:         cfg.Traces,
-		generalCfg:  cfg,
-		requestFunc: cfg.RetryConfig.RequestFunc(evaluate),
-		stopCh:      stopCh,
-		client:      httpClient,
-		instID:      counter.NextExporterID(),
+		name:          "traces",
+		cfg:           cfg.Traces,
+		generalCfg:    cfg,
+		requestFunc:   cfg.RetryConfig.RequestFunc(evaluate),
+		stopCh:        stopCh,
+		client:        httpClient,
+		exportTimeout: exportTimeout,
+		instID:        counter.NextExporterID(),
 	}
 }
 
@@ -130,7 +134,7 @@ func (c *client) Start(ctx context.Context) error {
 	// enable instrumentation can be set via code.
 	var err error
 	if c.inst == nil {
-		c.inst, err = observ.NewInstrumentation(c.instID, c.cfg.Endpoint)
+		c.inst, err = observ.NewInstrumentation(c.instID, c.cfg.Endpoint, c.cfg.Protocol)
 	}
 
 	// nothing to do
@@ -160,19 +164,11 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 	pbRequest := &coltracepb.ExportTraceServiceRequest{
 		ResourceSpans: protoSpans,
 	}
-	rawRequest, err := proto.Marshal(pbRequest)
-	if err != nil {
-		return err
-	}
 
 	ctx, cancel := c.contextWithStop(ctx)
 	defer cancel()
 
-	if maxSize := c.cfg.MaxRequestSize; maxSize > 0 && len(rawRequest) > maxSize {
-		return fmt.Errorf("request body too large: exceeded %d bytes", maxSize)
-	}
-
-	request, err := c.newRequest(rawRequest)
+	request, err := c.newRequest(pbRequest)
 	if err != nil {
 		return err
 	}
@@ -200,11 +196,10 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 		request.reset(ctx)
 		// nolint:gosec // URL is constructed from validated OTLP endpoint configuration
 		resp, err := c.client.Do(request.Request)
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Temporary() {
-			return newResponseError(http.Header{}, err)
-		}
 		if err != nil {
+			if retryableNetworkError(err) {
+				return newResponseError(http.Header{}, err)
+			}
 			return err
 		}
 
@@ -221,30 +216,38 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 			// Success, do not retry.
 			// Read the partial success message, if any.
 			var respData bytes.Buffer
-			if _, err := io.Copy(&respData, http.MaxBytesReader(nil, resp.Body, maxResponseBodySize)); err != nil {
-				var maxBytesErr *http.MaxBytesError
-				if errors.As(err, &maxBytesErr) {
-					return fmt.Errorf("response body too large: exceeded %d bytes", maxBytesErr.Limit)
-				}
+			if err := internal.CopyHTTPResponseBody(&respData, resp, c.cfg.MaxResponseSize); err != nil {
 				return err
 			}
 			if respData.Len() == 0 {
 				return nil
 			}
 
-			if resp.Header.Get("Content-Type") == "application/x-protobuf" {
-				var respProto coltracepb.ExportTraceServiceResponse
+			mediatype, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			if err != nil {
+				return nil
+			}
+
+			var respProto coltracepb.ExportTraceServiceResponse
+			switch {
+			case strings.EqualFold(mediatype, contentTypeProto):
 				if err := proto.Unmarshal(respData.Bytes(), &respProto); err != nil {
 					return err
 				}
+			case strings.EqualFold(mediatype, contentTypeJSON):
+				if err := otlpjson.UnmarshalExportTraceServiceResponse(respData.Bytes(), &respProto); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
 
-				if respProto.PartialSuccess != nil {
-					msg := respProto.PartialSuccess.GetErrorMessage()
-					n := respProto.PartialSuccess.GetRejectedSpans()
-					if n != 0 || msg != "" {
-						err := internal.TracePartialSuccessError(n, msg)
-						uploadErr = errors.Join(uploadErr, err)
-					}
+			if respProto.PartialSuccess != nil {
+				msg := respProto.PartialSuccess.GetErrorMessage()
+				n := respProto.PartialSuccess.GetRejectedSpans()
+				if n != 0 || msg != "" {
+					err := internal.TracePartialSuccessError(n, msg)
+					uploadErr = errors.Join(uploadErr, err)
 				}
 			}
 			return nil
@@ -256,11 +259,7 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 		// message to be returned. It will help in
 		// debugging the actual issue.
 		var respData bytes.Buffer
-		if _, err := io.Copy(&respData, http.MaxBytesReader(nil, resp.Body, maxResponseBodySize)); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				return fmt.Errorf("response body too large: exceeded %d bytes", maxBytesErr.Limit)
-			}
+		if err := internal.CopyHTTPResponseBody(&respData, resp, c.cfg.MaxResponseSize); err != nil {
 			return err
 		}
 		respStr := strings.TrimSpace(respData.String())
@@ -283,8 +282,25 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 	}))
 }
 
-func (c *client) newRequest(body []byte) (request, error) {
-	u := url.URL{Scheme: c.getScheme(), Host: c.cfg.Endpoint, Path: c.cfg.URLPath}
+func (c *client) marshalRequest(pbRequest *coltracepb.ExportTraceServiceRequest) ([]byte, error) {
+	if c.cfg.Protocol == otlpconfig.ProtocolHTTPJSON {
+		rawRequest, err := otlpjson.MarshalExportTraceServiceRequest(pbRequest)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request body in json: %w", err)
+		}
+		return rawRequest, nil
+	}
+
+	rawRequest, err := proto.Marshal(pbRequest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request body in protobuf: %w", err)
+	}
+
+	return rawRequest, nil
+}
+
+func (c *client) newRequest(pbRequest *coltracepb.ExportTraceServiceRequest) (request, error) {
+	u := url.URL{Scheme: c.getScheme(), Host: c.cfg.Endpoint, Path: c.cfg.URLPath, RawPath: c.cfg.URLRawPath}
 	r, err := http.NewRequestWithContext(context.Background(), http.MethodPost, u.String(), http.NoBody)
 	if err != nil {
 		return request{Request: r}, err
@@ -297,6 +313,18 @@ func (c *client) newRequest(body []byte) (request, error) {
 		r.Header.Set(k, v)
 	}
 	r.Header.Set("Content-Type", contentTypeProto)
+	if c.cfg.Protocol == otlpconfig.ProtocolHTTPJSON {
+		r.Header.Set("Content-Type", contentTypeJSON)
+	}
+
+	body, err := c.marshalRequest(pbRequest)
+	if err != nil {
+		return request{Request: r}, err
+	}
+
+	if maxSize := c.cfg.MaxRequestSize; maxSize > 0 && len(body) > maxSize {
+		return request{Request: r}, fmt.Errorf("request body too large: exceeded %d bytes", maxSize)
+	}
 
 	req := request{Request: r}
 	switch Compression(c.cfg.Compression) {
@@ -391,9 +419,9 @@ func newResponseError(header http.Header, wrapped error) error {
 
 func retryAfterDuration(v string) time.Duration {
 	if t, err := strconv.ParseInt(v, 10, 64); err == nil && t >= 0 {
-		const maxRetryAfterSeconds = int64(1<<63-1) / int64(time.Second)
+		const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
 		if t > maxRetryAfterSeconds {
-			return time.Duration(1<<63 - 1)
+			return time.Duration(math.MaxInt64)
 		}
 		return time.Duration(t) * time.Second
 	}
@@ -458,8 +486,14 @@ func (c *client) getScheme() string {
 
 func (c *client) contextWithStop(ctx context.Context) (context.Context, context.CancelFunc) {
 	// Unify the parent context Done signal with the client's stop
-	// channel.
-	ctx, cancel := context.WithCancel(ctx)
+	// channel. A positive timeout also bounds retries, matching the gRPC
+	// exporters. WithTimeout(0) installs no deadline.
+	var cancel context.CancelFunc
+	if c.exportTimeout > 0 {
+		ctx, cancel = context.WithTimeoutCause(ctx, c.exportTimeout, errors.New("exporter export timeout"))
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	go func(ctx context.Context, cancel context.CancelFunc) {
 		select {
 		case <-ctx.Done():
@@ -470,4 +504,86 @@ func (c *client) contextWithStop(ctx context.Context) (context.Context, context.
 		}
 	}(ctx, cancel)
 	return ctx, cancel
+}
+
+// retryableNetworkError reports whether err is a transient network failure
+// that should be retried for OTLP/HTTP export.
+//
+// Go's url.Error.Temporary returns false for ordinary disconnects such as
+// EOF, connection reset, and connection refused. Those failures are still
+// transient for exporters and must be retried.
+//
+// Cancellation is left to the retry loop: an http.Client.Timeout error matches
+// context.DeadlineExceeded even while the export context is still live, and is
+// retryable.
+func retryableNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	if netErr, ok := errors.AsType[net.Error](err); ok {
+		if netErr.Timeout() {
+			return true
+		}
+		// Temporary is deprecated but remains the only signal for some
+		// transient network conditions.
+		//nolint:staticcheck // SA1019: Temporary is deprecated.
+		if netErr.Temporary() {
+			return true
+		}
+	}
+
+	// Dial/read/write failures (connection refused, reset, unreachable)
+	// are wrapped as *net.OpError and are transient for OTLP export. TLS
+	// alerts are also *net.OpError but use the "local error" and "remote
+	// error" ops, and are permanent.
+	opErr, ok := errors.AsType[*net.OpError](err)
+	// net/http wraps failures reaching a proxy in an outer "proxyconnect"
+	// *net.OpError, and SOCKS handshake failures in a "socks connect" one;
+	// classify the underlying failure instead. SOCKS authentication and
+	// protocol failures are not *net.OpError underneath, so stay permanent.
+	for ok && (opErr.Op == "proxyconnect" || opErr.Op == "socks connect") {
+		if opErr.Op == "socks connect" && socksTransientReply(opErr.Err) {
+			return true
+		}
+		opErr, ok = errors.AsType[*net.OpError](opErr.Err)
+	}
+	if !ok {
+		return false
+	}
+	switch opErr.Op {
+	case "dial", "read", "write":
+	default:
+		return false
+	}
+	// An invalid endpoint address (e.g. port 65536) fails the dial with an
+	// *net.AddrError. A DNS failure that is temporary or a timeout was
+	// already accepted above; any other DNS failure is permanent.
+	if _, ok := errors.AsType[*net.AddrError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return false
+	}
+	return true
+}
+
+// socksTransientReply reports whether err is a SOCKS5 proxy reply that the
+// destination was unreachable or refused the connection. These match the
+// direct dial failures retried above. net/http exposes the reply code only as
+// an error message, so the messages are matched exactly.
+func socksTransientReply(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch err.Error() {
+	case "unknown error connection refused",
+		"unknown error network unreachable",
+		"unknown error host unreachable":
+		return true
+	}
+	return false
 }
