@@ -88,6 +88,32 @@ func myFormHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+func repeatedNamesFormHandler(method string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `
+		<form method="%s" action="/echoform">
+			<input type="checkbox" name="topping" value="bacon" checked>
+			<button type="submit" name="topping" value="mushroom">Add mushroom</button>
+			<input type="checkbox" name="topping" value="cheese">
+			<input type="checkbox" name="topping" value="onion" checked>
+			<input type="submit" name="topping" value="pepper" id="pepper">
+			<select name="size" multiple>
+				<option selected>small</option>
+				<option selected>large</option>
+			</select>
+			<select name="extra" multiple>
+				<option>sauce</option>
+			</select>
+			<input type="text" name="custname" value="k6">
+		</form>`, method)
+	}
+}
+
+func echoFormHandler(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	_, _ = w.Write([]byte(r.Form.Encode()))
+}
+
 func jsonHandler(w http.ResponseWriter, _ *http.Request) {
 	body := []byte(jsonData)
 	w.Header().Set("Content-Type", "application/json")
@@ -162,6 +188,9 @@ func TestResponse(t *testing.T) {
 	sr := tb.Replacer.Replace
 
 	tb.Mux.HandleFunc("/myforms/get", myFormHandler)
+	tb.Mux.HandleFunc("/repeatednames/get", repeatedNamesFormHandler("get"))
+	tb.Mux.HandleFunc("/repeatednames/post", repeatedNamesFormHandler("post"))
+	tb.Mux.HandleFunc("/echoform", echoFormHandler)
 	tb.Mux.HandleFunc("/json", jsonHandler)
 	tb.Mux.HandleFunc("/invalidjson", invalidJSONHandler)
 
@@ -384,12 +413,38 @@ func TestResponse(t *testing.T) {
 				if (data.input_with_value[0] !== "value" ||
 					data.input_without_value[0] !== "" ||
 					data.select_one[0] !== "yes this option" ||
-					data.select_multi[0] !== "option 2,option 3" ||
+					data.select_multi.join("|") !== "option 2|option 3" ||
 					data.textarea[0] !== "Lorem ipsum dolor sit amet"
 				) { throw new Error("incorrect body: " + JSON.stringify(data, null, 4) ); }
 			`))
 			require.NoError(t, err)
 			assertRequestMetricsEmitted(t, metrics.GetBufferedSamples(samples), "GET", sr("HTTPBIN_URL/myforms/get"), 200, "")
+		})
+
+		t.Run("repeatedNames", func(t *testing.T) {
+			for _, method := range []string{"get", "post"} {
+				v, err := rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm().body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=mushroom&topping=onion", v.String(), method)
+
+				v, err = rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm({
+					submitSelector: "#pepper",
+				}).body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=onion&topping=pepper", v.String(), method)
+
+				v, err = rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm({
+					submitSelector: "#none",
+				}).body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=small&size=large&topping=bacon&topping=onion", v.String(), method)
+
+				v, err = rt.RunString(sr(`http.get("HTTPBIN_URL/repeatednames/` + method + `").submitForm({
+					fields: { topping: ["cheese", "egg"], size: "medium" },
+				}).body`))
+				require.NoError(t, err)
+				assert.Equal(t, "custname=k6&size=medium&topping=cheese&topping=egg", v.String(), method)
+			}
 		})
 	})
 

@@ -13,7 +13,17 @@ type FormValue struct {
 }
 
 func (s Selection) SerializeArray() []FormValue {
-	submittableSelector := "input,select,textarea,keygen"
+	return s.serializeArray(nil)
+}
+
+// SerializeForm includes the first matching submitter in document order alongside the
+// other controls. The JavaScript serializeArray method never includes a submitter.
+func SerializeForm(form Selection, submitSelector string) []FormValue {
+	return form.serializeArray(form.Single(submitSelector).sel)
+}
+
+func (s Selection) serializeArray(submitter *goquery.Selection) []FormValue {
+	submittableSelector := "input,select,textarea,keygen,button"
 	var formElements *goquery.Selection
 	if s.sel.Is("form") {
 		formElements = s.sel.Find(submittableSelector)
@@ -28,9 +38,15 @@ func (s Selection) SerializeArray() []FormValue {
 		_, disabled := sel.Attr("disabled")
 		_, checked := sel.Attr("checked")
 
-		return name != "" && // Must have a non-empty name
-			!disabled && // Must not be disabled
-			inputType != "submit" && // Must not be a button
+		if name == "" || disabled {
+			return false
+		}
+		if sel.IsSelection(submitter) {
+			return true
+		}
+
+		return goquery.NodeName(sel) != ButtonTagName &&
+			inputType != "submit" &&
 			inputType != "button" &&
 			inputType != "reset" &&
 			inputType != "image" && // Must not be an image or file
