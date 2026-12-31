@@ -659,3 +659,158 @@ func assertTags(t *testing.T, sample metrics.Sample, tags map[string]string) {
 		assert.Equal(t, v, tag)
 	}
 }
+
+func TestStream_WriteInvalidPayload(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		streamArgs string
+	}{
+		{
+			name:       "without timeout",
+			streamArgs: `client, "main.FeatureExplorer/ListFeatures"`,
+		},
+		{
+			name:       "with timeout",
+			streamArgs: `client, "main.FeatureExplorer/ListFeatures", { timeout: "10m" }`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ts := newTestState(t)
+
+			stub := &featureExplorerStub{
+				listFeatures: func(_ *grpcservice.Rectangle, stream grpcservice.FeatureExplorer_ListFeaturesServer) error {
+					return stream.Send(&grpcservice.Feature{
+						Name: "ok",
+						Location: &grpcservice.Point{
+							Latitude:  1,
+							Longitude: 2,
+						},
+					})
+				},
+			}
+			grpcservice.RegisterFeatureExplorerServer(ts.httpBin.ServerGRPC, stub)
+
+			initString := codeBlock{
+				code: `
+				var client = new grpc.Client();
+				client.load([], "../../../../lib/testutils/grpcservice/route_guide.proto");`,
+			}
+			val, err := ts.Run(initString.code)
+			assertResponse(t, initString, err, val, ts)
+
+			ts.ToVUContext()
+
+			vuString := codeBlock{
+				code: `
+				client.connect("GRPCBIN_ADDR");
+				let stream = new grpc.Stream(` + tc.streamArgs + `);
+				stream.on('data', function (data) {
+					call('data:' + data.name);
+				});
+				stream.on('error', function (e) {
+					call('error:' + e.code + ':' + e.message);
+				});
+				stream.on('end', function () {
+					call('end');
+				});
+
+				// Valid JSON, invalid protojson for int32 field.
+				stream.write({ lo: { latitude: 'not-a-number' } });
+				stream.end();
+				`,
+			}
+
+			val, err = ts.RunOnEventLoop(vuString.code)
+			assertResponse(t, vuString, err, val, ts)
+
+			recorded := ts.callRecorder.Recorded()
+			require.Len(t, recorded, 2)
+			assert.Contains(t, recorded[0], "error:2:can't serialise request object to protocol buffer")
+			assert.Equal(t, "end", recorded[1])
+
+			// Verify the client connection remains usable for subsequent streams.
+			nextStream := codeBlock{
+				code: `
+				let stream2 = new grpc.Stream(client, "main.FeatureExplorer/ListFeatures");
+				stream2.on('data', function (data) {
+					call('stream2:data:' + data.name);
+				});
+				stream2.on('error', function (e) {
+					call('stream2:error:' + e.code + ':' + e.message);
+				});
+				stream2.on('end', function () {
+					call('stream2:end');
+				});
+				stream2.write({
+					lo: { latitude: 1, longitude: 2 },
+					hi: { latitude: 3, longitude: 4 },
+				});
+				stream2.end();
+				`,
+			}
+
+			val, err = ts.RunOnEventLoop(nextStream.code)
+			assertResponse(t, nextStream, err, val, ts)
+
+			recorded = ts.callRecorder.Recorded()
+			require.Len(t, recorded, 4)
+			assert.Equal(t, "stream2:data:ok", recorded[2])
+			assert.Equal(t, "stream2:end", recorded[3])
+		})
+	}
+}
+
+func TestStream_ServerCanceled(t *testing.T) {
+	t.Parallel()
+
+	ts := newTestState(t)
+
+	stub := &featureExplorerStub{
+		listFeatures: func(_ *grpcservice.Rectangle, _ grpcservice.FeatureExplorer_ListFeaturesServer) error {
+			return status.Error(codes.Canceled, "server canceled")
+		},
+	}
+	grpcservice.RegisterFeatureExplorerServer(ts.httpBin.ServerGRPC, stub)
+
+	initString := codeBlock{
+		code: `
+		var client = new grpc.Client();
+		client.load([], "../../../../lib/testutils/grpcservice/route_guide.proto");`,
+	}
+	val, err := ts.Run(initString.code)
+	assertResponse(t, initString, err, val, ts)
+
+	ts.ToVUContext()
+
+	vuString := codeBlock{
+		code: `
+		client.connect("GRPCBIN_ADDR");
+		let stream = new grpc.Stream(client, "main.FeatureExplorer/ListFeatures");
+		stream.on('error', function (e) {
+			call('error:' + e.code + ':' + e.message);
+		});
+		stream.on('end', function () {
+			call('end');
+		});
+		stream.write({
+			lo: { latitude: 1, longitude: 2 },
+			hi: { latitude: 3, longitude: 4 },
+		});
+		stream.end();
+		`,
+	}
+
+	val, err = ts.RunOnEventLoop(vuString.code)
+	assertResponse(t, vuString, err, val, ts)
+
+	assert.Equal(t, []string{
+		"error:2:canceled by client (k6)",
+		"end",
+	}, ts.callRecorder.Recorded())
+}
