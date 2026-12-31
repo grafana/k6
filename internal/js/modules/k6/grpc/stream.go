@@ -63,7 +63,7 @@ type stream struct {
 
 	eventListeners *eventListeners
 
-	timeoutCancel context.CancelFunc
+	cancel context.CancelFunc
 }
 
 // defineStream defines the sobek.Object that is given to js to interact with the Stream
@@ -92,12 +92,15 @@ func (s *stream) beginStream(p *callParams) error {
 
 	if p.Timeout != time.Duration(0) {
 		ctx, cancel = context.WithTimeout(ctx, p.Timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
 	}
 
-	s.timeoutCancel = cancel
+	s.cancel = cancel
 
 	stream, err := s.client.conn.NewStream(ctx, *req)
 	if err != nil {
+		cancel()
 		return fmt.Errorf("failed to create a new stream: %w", err)
 	}
 	s.stream = stream
@@ -122,6 +125,7 @@ func (s *stream) loop() {
 
 	defer func() {
 		wg.Wait()
+		s.cancel()
 		s.tq.Close()
 	}()
 
@@ -346,7 +350,10 @@ func (s *stream) write(input sobek.Value) {
 		s.logger.WithError(err).Warnf("can't marshal message")
 	}
 
-	s.writeQueueCh <- message{msg: b}
+	select {
+	case s.writeQueueCh <- message{msg: b}:
+	case <-s.done:
+	}
 }
 
 // end closes client the stream
@@ -358,26 +365,32 @@ func (s *stream) end() {
 	s.logger.Debugf("finishing stream %s writing", s.method)
 
 	s.writingState = closed
-	s.writeQueueCh <- message{isClosing: true}
+	select {
+	case s.writeQueueCh <- message{isClosing: true}:
+	case <-s.done:
+	}
 }
 
 func (s *stream) closeWithError(err error) error {
-	s.close(err)
+	if !s.close(err) {
+		return nil
+	}
 
 	return s.callErrorListeners(err)
 }
 
-// close closes the stream and call end event listeners
+// close closes the stream and queues end event listeners.
+// It reports whether this call closed the stream.
 // Note: in the regular closing the io.EOF could come
-func (s *stream) close(err error) {
+func (s *stream) close(err error) bool {
 	if err == nil {
-		return
+		return false
 	}
 
 	select {
 	case <-s.done:
 		s.logger.Debugf("stream %v is already closed", s.method)
-		return
+		return false
 	default:
 	}
 
@@ -388,9 +401,11 @@ func (s *stream) close(err error) {
 		return s.callEventListeners(eventEnd)
 	})
 
-	if s.timeoutCancel != nil {
-		s.timeoutCancel()
+	if s.cancel != nil {
+		s.cancel()
 	}
+
+	return true
 }
 
 func (s *stream) callErrorListeners(e error) error {
