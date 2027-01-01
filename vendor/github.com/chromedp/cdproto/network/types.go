@@ -43,6 +43,7 @@ const (
 	ResourceTypeCSPViolationReport ResourceType = "CSPViolationReport"
 	ResourceTypePreflight          ResourceType = "Preflight"
 	ResourceTypeFedCM              ResourceType = "FedCM"
+	ResourceTypeEmailVerification  ResourceType = "EmailVerification"
 	ResourceTypeOther              ResourceType = "Other"
 )
 
@@ -259,6 +260,7 @@ type Request struct {
 	TrustTokenParams *TrustTokenParams         `json:"trustTokenParams,omitempty,omitzero"` // Set for requests when the TrustToken API is used. Contains the parameters passed by the developer (e.g. via "fetch") as understood by the backend.
 	IsSameSite       bool                      `json:"isSameSite"`                          // True if this resource request is considered to be the 'same site' as the request corresponding to the main frame.
 	IsAdRelated      bool                      `json:"isAdRelated"`                         // True when the resource request is ad-related.
+	AdProvenance     *cdp.AdProvenance         `json:"adProvenance,omitempty,omitzero"`     // The provenance of an ad resource request, if it is ad-related and provenance is available.
 }
 
 // SignedCertificateTimestamp details of a signed certificate timestamp
@@ -631,7 +633,7 @@ type Cookie struct {
 	Value              string              `json:"value"`                           // Cookie value.
 	Domain             string              `json:"domain"`                          // Cookie domain.
 	Path               string              `json:"path"`                            // Cookie path.
-	Expires            float64             `json:"expires"`                         // Cookie expiration date as the number of seconds since the UNIX epoch. The value is set to -1 if the expiry date is not set. The value can be null for values that cannot be represented in JSON (±Inf).
+	Expires            float64             `json:"expires"`                         // Cookie expiration date as the number of seconds since the UNIX epoch. The value is set to -1 if the expiry date is not set. The value is set to 0 for cookies with the earliest representable expiration time (e.g. Max-Age <= 0).
 	Size               int64               `json:"size"`                            // Cookie size.
 	HTTPOnly           bool                `json:"httpOnly"`                        // True if cookie is http-only.
 	Secure             bool                `json:"secure"`                          // True if cookie is secure.
@@ -1297,11 +1299,15 @@ const (
 	DeviceBoundSessionFetchResultFailedToUnwrapKey                                 DeviceBoundSessionFetchResult = "FailedToUnwrapKey"
 	DeviceBoundSessionFetchResultSessionDeletedDuringRefresh                       DeviceBoundSessionFetchResult = "SessionDeletedDuringRefresh"
 	DeviceBoundSessionFetchResultCrossOriginRegistrationSiteNotIncluded            DeviceBoundSessionFetchResult = "CrossOriginRegistrationSiteNotIncluded"
-	DeviceBoundSessionFetchResultInvalidPreProvisionedKeyInitiatorMissing          DeviceBoundSessionFetchResult = "InvalidPreProvisionedKeyInitiatorMissing"
 	DeviceBoundSessionFetchResultPreProvisionedKeyAccessNotGranted                 DeviceBoundSessionFetchResult = "PreProvisionedKeyAccessNotGranted"
 	DeviceBoundSessionFetchResultPreProvisionedKeyNotFound                         DeviceBoundSessionFetchResult = "PreProvisionedKeyNotFound"
 	DeviceBoundSessionFetchResultAttestationCertificationError                     DeviceBoundSessionFetchResult = "AttestationCertificationError"
 	DeviceBoundSessionFetchResultAttestationSigningError                           DeviceBoundSessionFetchResult = "AttestationSigningError"
+	DeviceBoundSessionFetchResultFederatedRegistrationRedirected                   DeviceBoundSessionFetchResult = "FederatedRegistrationRedirected"
+	DeviceBoundSessionFetchResultCrossSiteRefreshSessionConfig                     DeviceBoundSessionFetchResult = "CrossSiteRefreshSessionConfig"
+	DeviceBoundSessionFetchResultPreProvisionedKeyInUse                            DeviceBoundSessionFetchResult = "PreProvisionedKeyInUse"
+	DeviceBoundSessionFetchResultPreProvisionedKeyDeletedDuringRegistration        DeviceBoundSessionFetchResult = "PreProvisionedKeyDeletedDuringRegistration"
+	DeviceBoundSessionFetchResultCrossSiteRegistrationSessionConfig                DeviceBoundSessionFetchResult = "CrossSiteRegistrationSessionConfig"
 )
 
 // DeviceBoundSessionFailedRequest details about a failed device bound
@@ -1368,8 +1374,9 @@ type LoadNetworkResourcePageResult struct {
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Network#type-LoadNetworkResourceOptions
 type LoadNetworkResourceOptions struct {
-	DisableCache       bool `json:"disableCache"`
-	IncludeCredentials bool `json:"includeCredentials"`
+	DisableCache       bool         `json:"disableCache"`
+	IncludeCredentials bool         `json:"includeCredentials"`
+	LoaderID           cdp.LoaderID `json:"loaderId,omitempty,omitzero"` // Loader id of the document to get the resource for. If specified, the command fails unless that document is still the current document of the frame. If omitted, the resource is fetched on behalf of whichever document is current in the frame. Ignored for worker targets.
 }
 
 // RequestReferrerPolicy the referrer policy of the request, as defined in
@@ -1424,13 +1431,14 @@ func (t InitiatorType) String() string {
 
 // InitiatorType values.
 const (
-	InitiatorTypeParser         InitiatorType = "parser"
-	InitiatorTypeScript         InitiatorType = "script"
-	InitiatorTypePreload        InitiatorType = "preload"
-	InitiatorTypeSignedExchange InitiatorType = "SignedExchange"
-	InitiatorTypePreflight      InitiatorType = "preflight"
-	InitiatorTypeFedCM          InitiatorType = "FedCM"
-	InitiatorTypeOther          InitiatorType = "other"
+	InitiatorTypeParser            InitiatorType = "parser"
+	InitiatorTypeScript            InitiatorType = "script"
+	InitiatorTypePreload           InitiatorType = "preload"
+	InitiatorTypeSignedExchange    InitiatorType = "SignedExchange"
+	InitiatorTypePreflight         InitiatorType = "preflight"
+	InitiatorTypeFedCM             InitiatorType = "FedCM"
+	InitiatorTypeEmailVerification InitiatorType = "EmailVerification"
+	InitiatorTypeOther             InitiatorType = "other"
 )
 
 // AuthChallengeSource source of the authentication challenge.

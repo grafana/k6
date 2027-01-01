@@ -45,7 +45,7 @@ github.com/cenkalti/backoff/v7
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/chromedp/cdproto v0.158.3
+# github.com/chromedp/cdproto v0.162.8
 ## explicit; go 1.25
 github.com/chromedp/cdproto
 github.com/chromedp/cdproto/accessibility
@@ -56,6 +56,7 @@ github.com/chromedp/cdproto/autofill
 github.com/chromedp/cdproto/backgroundservice
 github.com/chromedp/cdproto/bluetoothemulation
 github.com/chromedp/cdproto/browser
+github.com/chromedp/cdproto/builtinai
 github.com/chromedp/cdproto/cachestorage
 github.com/chromedp/cdproto/cast
 github.com/chromedp/cdproto/cdp

@@ -34,10 +34,10 @@ const (
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Browser#type-Bounds
 type Bounds struct {
-	Left        *int64      `json:"left,omitempty,omitzero"`        // The offset from the left edge of the screen to the window in pixels.
-	Top         *int64      `json:"top,omitempty,omitzero"`         // The offset from the top edge of the screen to the window in pixels.
-	Width       int64       `json:"width,omitempty,omitzero"`       // The window width in pixels.
-	Height      int64       `json:"height,omitempty,omitzero"`      // The window height in pixels.
+	Left        *int64      `json:"left,omitempty,omitzero"`        // The offset from the left edge of the screen to the window in pixels. Must be between -10000000 and 10000000.
+	Top         *int64      `json:"top,omitempty,omitzero"`         // The offset from the top edge of the screen to the window in pixels. Must be between -10000000 and 10000000.
+	Width       int64       `json:"width,omitempty,omitzero"`       // The window width in pixels. Must be between 0 and 131072, and width * height must not exceed 268435456.
+	Height      int64       `json:"height,omitempty,omitzero"`      // The window height in pixels. Must be between 0 and 131072, and width * height must not exceed 268435456.
 	WindowState WindowState `json:"windowState,omitempty,omitzero"` // The window state. Default to normal.
 }
 
@@ -84,7 +84,6 @@ const (
 	PermissionTypeSmartCard                PermissionType = "smartCard"
 	PermissionTypeSpeakerSelection         PermissionType = "speakerSelection"
 	PermissionTypeStorageAccess            PermissionType = "storageAccess"
-	PermissionTypeTopLevelStorageAccess    PermissionType = "topLevelStorageAccess"
 	PermissionTypeVideoCapture             PermissionType = "videoCapture"
 	PermissionTypeVr                       PermissionType = "vr"
 	PermissionTypeWakeLockScreen           PermissionType = "wakeLockScreen"

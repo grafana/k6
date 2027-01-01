@@ -13,7 +13,8 @@ import (
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Overlay#event-inspectNodeRequested
 type EventInspectNodeRequested struct {
-	BackendNodeID cdp.BackendNodeID `json:"backendNodeId"` // Id of the node to inspect.
+	BackendNodeID cdp.BackendNodeID `json:"backendNodeId"`                // Id of the node to inspect.
+	Modifiers     int64             `json:"modifiers,omitempty,omitzero"` // Bit field representing pressed modifier keys. Alt=1, Ctrl=2, Meta/Command=4, Shift=8. Omitted when inspection is not triggered by an input event.
 }
 
 // EventNodeHighlightRequested fired when the node should be highlighted.

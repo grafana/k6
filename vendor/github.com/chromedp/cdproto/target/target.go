@@ -23,6 +23,18 @@ type ActivateTargetParams struct {
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Target#method-activateTarget
 var ActivateTarget = cdp.Command[ActivateTargetParams, cdp.Empty]{Method: CommandActivateTarget}
 
+// LoadTargetParams are the parameters of the command Target.loadTarget.
+type LoadTargetParams struct {
+	TargetID ID `json:"targetId"`
+}
+
+// LoadTarget starts loading an unloaded tab target without focusing it and
+// returns without waiting for the load to finish. Does nothing if the tab is
+// already loaded, is loading, or crashed.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/Target#method-loadTarget
+var LoadTarget = cdp.Command[LoadTargetParams, cdp.Empty]{Method: CommandLoadTarget}
+
 // AttachToTargetParams are the parameters of the command
 // Target.attachToTarget.
 type AttachToTargetParams struct {
@@ -118,10 +130,10 @@ var GetBrowserContexts = cdp.Command[cdp.Empty, GetBrowserContextsResult]{Method
 // CreateTargetParams are the parameters of the command Target.createTarget.
 type CreateTargetParams struct {
 	URL                     string               `json:"url"`                                        // The initial URL the page will be navigated to. An empty string indicates about:blank.
-	Left                    *int64               `json:"left,omitempty,omitzero"`                    // Frame left origin in DIP (requires newWindow to be true or headless shell).
-	Top                     *int64               `json:"top,omitempty,omitzero"`                     // Frame top origin in DIP (requires newWindow to be true or headless shell).
-	Width                   int64                `json:"width,omitempty,omitzero"`                   // Frame width in DIP (requires newWindow to be true or headless shell).
-	Height                  int64                `json:"height,omitempty,omitzero"`                  // Frame height in DIP (requires newWindow to be true or headless shell).
+	Left                    *int64               `json:"left,omitempty,omitzero"`                    // Frame left origin in DIP (requires newWindow to be true or headless shell). Must be between -10000000 and 10000000.
+	Top                     *int64               `json:"top,omitempty,omitzero"`                     // Frame top origin in DIP (requires newWindow to be true or headless shell). Must be between -10000000 and 10000000.
+	Width                   int64                `json:"width,omitempty,omitzero"`                   // Frame width in DIP (requires newWindow to be true or headless shell). Must be between 0 and 131072, and width * height must not exceed 268435456.
+	Height                  int64                `json:"height,omitempty,omitzero"`                  // Frame height in DIP (requires newWindow to be true or headless shell). Must be between 0 and 131072, and width * height must not exceed 268435456.
 	WindowState             WindowState          `json:"windowState,omitempty,omitzero"`             // Frame window state (requires newWindow to be true or headless shell). Default is normal.
 	BrowserContextID        cdp.BrowserContextID `json:"browserContextId,omitempty,omitzero"`        // The browser context to create the page in.
 	EnableBeginFrameControl *bool                `json:"enableBeginFrameControl,omitempty,omitzero"` // Whether BeginFrames for this target will be controlled via DevTools (headless shell only, not supported on MacOS yet, false by default).
@@ -337,6 +349,7 @@ var TargetInfoChanged = cdp.Event[EventTargetInfoChanged]{Method: "Target.target
 // Command names.
 const (
 	CommandActivateTarget         = "Target.activateTarget"
+	CommandLoadTarget             = "Target.loadTarget"
 	CommandAttachToTarget         = "Target.attachToTarget"
 	CommandAttachToBrowserTarget  = "Target.attachToBrowserTarget"
 	CommandCloseTarget            = "Target.closeTarget"

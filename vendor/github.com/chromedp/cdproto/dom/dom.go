@@ -183,6 +183,31 @@ type GetContentQuadsResult struct {
 // See: https://chromedevtools.github.io/devtools-protocol/tot/DOM#method-getContentQuads
 var GetContentQuads = cdp.Command[GetContentQuadsParams, GetContentQuadsResult]{Method: CommandGetContentQuads}
 
+// GetVisibleContentQuadsParams are the parameters of the command
+// DOM.getVisibleContentQuads.
+type GetVisibleContentQuadsParams struct {
+	NodeID        cdp.NodeID             `json:"nodeId,omitempty,omitzero"`        // Identifier of the node.
+	BackendNodeID cdp.BackendNodeID      `json:"backendNodeId,omitempty,omitzero"` // Identifier of the backend node.
+	ObjectID      runtime.RemoteObjectID `json:"objectId,omitempty,omitzero"`      // JavaScript object id of the node wrapper.
+}
+
+// GetVisibleContentQuadsResult is the result of the command
+// DOM.getVisibleContentQuads.
+type GetVisibleContentQuadsResult struct {
+	Quads             []Quad  `json:"quads,omitempty,omitzero"`             // Quads that describe the visible part of the element relative to viewport. Quads that are not visible or have no area are omitted. A partly visible quad that is not axis-aligned (for example, of a rotated element) is replaced with its bounding box clipped to the visible area. Empty for an element without a box of its own, such as one with display: contents.
+	IntersectionRatio float64 `json:"intersectionRatio,omitempty,omitzero"` // Visible fraction of the element's border box, from 0 to 1, as IntersectionObserverEntry.intersectionRatio reports it for the implicit root. For an element without area, it is 1 if the element is inside the visible area and 0 otherwise.
+}
+
+// GetVisibleContentQuads returns quads that describe the visible part of an
+// element, along with the visible fraction of the element. Visibility is
+// computed as for an IntersectionObserver with the implicit root, so it
+// accounts for overflow clips of ancestors, clip-path, iframes and the
+// viewport, but not for other elements covering the element. Works for elements
+// only, not for other nodes.
+//
+// See: https://chromedevtools.github.io/devtools-protocol/tot/DOM#method-getVisibleContentQuads
+var GetVisibleContentQuads = cdp.Command[GetVisibleContentQuadsParams, GetVisibleContentQuadsResult]{Method: CommandGetVisibleContentQuads}
+
 // GetDocumentParams are the parameters of the command DOM.getDocument.
 type GetDocumentParams struct {
 	Depth  *int64 `json:"depth,omitempty,omitzero"`  // The maximum depth at which children should be retrieved, defaults to 1. Use -1 for the entire subtree or provide an integer larger than 0.
@@ -943,6 +968,7 @@ const (
 	CommandGetAttributes                      = "DOM.getAttributes"
 	CommandGetBoxModel                        = "DOM.getBoxModel"
 	CommandGetContentQuads                    = "DOM.getContentQuads"
+	CommandGetVisibleContentQuads             = "DOM.getVisibleContentQuads"
 	CommandGetDocument                        = "DOM.getDocument"
 	CommandGetNodesForSubtreeByStyle          = "DOM.getNodesForSubtreeByStyle"
 	CommandGetNodeForLocation                 = "DOM.getNodeForLocation"
