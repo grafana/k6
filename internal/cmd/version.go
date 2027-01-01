@@ -168,10 +168,12 @@ func versionDetailsWithExtensions(exts []*ext.Extension) (map[string]any, error)
 	// extInfo represents the JSON structure for an extension in the version details
 	// modeled after k6 extension registry structure
 	type extInfo struct {
-		Module  string   `json:"module"`
-		Version string   `json:"version"`
-		Imports []string `json:"imports,omitempty"`
-		Outputs []string `json:"outputs,omitempty"`
+		Module        string   `json:"module"`
+		Version       string   `json:"version"`
+		Imports       []string `json:"imports,omitempty"`
+		Outputs       []string `json:"outputs,omitempty"`
+		Subcommands   []string `json:"subcommands,omitempty"`
+		SecretSources []string `json:"secret_sources,omitempty"`
 	}
 
 	infoList := make([]*extInfo, 0, len(exts))
@@ -197,9 +199,9 @@ func versionDetailsWithExtensions(exts []*ext.Extension) (map[string]any, error)
 		case ext.JSExtension:
 			info.Imports = append(info.Imports, e.Name)
 		case ext.SecretSourceExtension:
-			// currently, no special handling is needed for secret source extensions
+			info.SecretSources = append(info.SecretSources, e.Name)
 		case ext.SubcommandExtension:
-			// currently, no special handling is needed for subcommand extensions
+			info.Subcommands = append(info.Subcommands, e.Name)
 		default:
 			// report unhandled extension type for future proofing
 			return details, fmt.Errorf("unhandled extension type: %s", e.Type)
