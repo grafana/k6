@@ -349,6 +349,10 @@ func (s Selection) Val() sobek.Value {
 			return s.rt.ToValue(selected.Map(func(_ int, opt *goquery.Selection) string { return valueOrHTML(opt) }))
 		}
 
+		if selected.Length() == 0 {
+			selected = defaultOption(s.sel.First())
+		}
+
 		return s.rt.ToValue(valueOrHTML(selected))
 
 	default:

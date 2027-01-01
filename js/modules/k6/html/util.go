@@ -45,6 +45,18 @@ func valueOrHTML(s *goquery.Selection) string {
 	return ""
 }
 
+// defaultOption returns the option a browser preselects in a single-choice
+// drop-down when none has the selected attribute: the first one that isn't
+// disabled. A select shown as a list box (size > 1) has no default.
+func defaultOption(sel *goquery.Selection) *goquery.Selection {
+	options := sel.Find("option")
+	if size, err := strconv.Atoi(sel.AttrOr("size", "")); err == nil && size > 1 {
+		return options.Slice(0, 0)
+	}
+
+	return options.Not("[disabled], optgroup[disabled] > option").First()
+}
+
 func getHTMLAttr(node *gohtml.Node, name string) *gohtml.Attribute {
 	for i := 0; i < len(node.Attr); i++ {
 		if node.Attr[i].Key == name {
