@@ -755,6 +755,50 @@ func TestRequest(t *testing.T) {
 						"",
 					)
 				})
+				t.Run("cookie header", func(t *testing.T) {
+					echo := func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.WriteString(w, r.Header.Get("Cookie"))
+					}
+					tb.Mux.HandleFunc("/echo-cookie-header", echo)
+					tb.Mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+						http.SetCookie(w, &http.Cookie{Name: "session", Value: "new", Path: "/"})
+						http.Redirect(w, r, "/redirect-to?url=/echo-cookie-header", http.StatusFound)
+					})
+
+					for name, tc := range map[string]struct{ path, params, expected string }{
+						"same host": {
+							path:     "/redirect-to?url=/echo-cookie-header",
+							params:   `{ headers: { Cookie: "session=old; lang=de" } }`,
+							expected: "session=old; lang=de",
+						},
+						"with params.cookies": {
+							path:     "/redirect-to?url=/echo-cookie-header",
+							params:   `{ headers: { Cookie: "session=old" }, cookies: { a: "b" } }`,
+							expected: "session=old; a=b",
+						},
+						"replaced by the redirect": {
+							path:     "/login",
+							params:   `{ headers: { Cookie: "session=old; lang=de" } }`,
+							expected: "lang=de; session=new",
+						},
+						"other host": {
+							path:     "/redirect-to?url=HTTPSBIN_URL/echo-cookie-header",
+							params:   `{ headers: { Cookie: "session=old" } }`,
+							expected: "",
+						},
+					} {
+						t.Run(name, func(t *testing.T) {
+							cookieJar, err := cookiejar.New(nil)
+							require.NoError(t, err)
+							state.CookieJar = cookieJar
+
+							body, err := rt.RunString(sr(`http.get("HTTPBIN_URL` + tc.path + `", ` + tc.params + `).body`))
+							require.NoError(t, err)
+							assert.Equal(t, tc.expected, body.String())
+							metrics.GetBufferedSamples(samples)
+						})
+					}
+				})
 				t.Run("set cookie after redirect and before second redirect", func(t *testing.T) {
 					cookieJar, err := cookiejar.New(nil)
 					require.NoError(t, err)
