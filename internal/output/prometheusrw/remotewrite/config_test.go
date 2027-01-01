@@ -937,7 +937,7 @@ func TestConfigRemoteConfigSigV4(t *testing.T) {
 func TestParseEnvsHeadersWithColonInValue(t *testing.T) {
 	t.Parallel()
 
-	c, err := ParseEnvs(map[string]string{
+	c, err := parseEnvs(map[string]string{
 		"K6_PROMETHEUS_RW_HTTP_HEADERS": "X-Callback:https://example.com/hook,Authorization:Bearer a:b:c",
 	})
 	require.NoError(t, err)
