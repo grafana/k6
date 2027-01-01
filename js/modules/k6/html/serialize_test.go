@@ -5,6 +5,7 @@ import (
 
 	"github.com/grafana/sobek"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testSerializeHTML = `
@@ -203,5 +204,42 @@ func TestSerializeBooleanAttributes(t *testing.T) {
 	v, err := rt.RunString(`doc.find("form").serialize()`)
 	if assert.NoError(t, err) {
 		assert.Equal(t, "checkbox_bare=a&checkbox_empty=b&radio_bare=c&text_enabled=g", v.String())
+	}
+}
+
+func TestSerializeSelectDefaultOption(t *testing.T) {
+	t.Parallel()
+
+	// Without a selected attribute, browsers preselect the first option that
+	// isn't disabled, unless the select is a list box.
+	testCases := []struct {
+		name, html, expected string
+	}{
+		{"first option", `<select name="s"><option value="a">A</option><option value="b">B</option></select>`, "s=a"},
+		{"option text", `<select name="s"><option>A</option><option>B</option></select>`, "s=A"},
+		{"size 1", `<select name="s" size="1"><option value="a">A</option></select>`, "s=a"},
+		{"disabled option", `<select name="s"><option value="a" disabled>A</option><option value="b">B</option></select>`, "s=b"},
+		{
+			"disabled optgroup",
+			`<select name="s"><optgroup disabled><option value="a">A</option></optgroup>` +
+				`<optgroup><option value="b">B</option></optgroup></select>`,
+			"s=b",
+		},
+		{"selected option", `<select name="s"><option value="a">A</option><option value="b" selected>B</option></select>`, "s=b"},
+		{"all disabled", `<select name="s"><option value="a" disabled>A</option></select>`, "s="},
+		{"no options", `<select name="s"></select>`, "s="},
+		{"list box", `<select name="s" size="2"><option value="a">A</option><option value="b">B</option></select>`, "s="},
+		{"multiple", `<select name="s" multiple><option value="a">A</option></select>`, ""},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rt := getTestRuntimeWithDoc(t, `<form>`+tc.html+`</form>`)
+			v, err := rt.RunString(`doc.find("form").serialize()`)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, v.String())
+		})
 	}
 }
