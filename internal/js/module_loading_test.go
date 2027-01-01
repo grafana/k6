@@ -596,6 +596,21 @@ func TestDefaultNamedExports(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestNamedImportsKeepIdentity(t *testing.T) {
+	t.Parallel()
+	_, err := getSimpleRunner(t, "/script.js", `
+		import { check } from "k6";
+		import { Counter } from "k6/metrics";
+
+		const sameCheck = check, SameCounter = Counter;
+		if (check !== sameCheck || Counter !== SameCounter) {
+			throw new Error("an imported name changed between two uses");
+		}
+		export default () => {}
+	`, lib.RuntimeOptions{CompatibilityMode: null.StringFrom("extended")})
+	require.NoError(t, err)
+}
+
 func TestStarImport(t *testing.T) {
 	t.Parallel()
 

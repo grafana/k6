@@ -43,7 +43,7 @@ func (gm *goModule) Instantiate(rt *sobek.Runtime) (sobek.CyclicModuleInstance, 
 			callback(gm.exportedNames)
 		}
 	}
-	return &goModuleInstance{rt: rt, mi: mi}, nil
+	return &goModuleInstance{rt: rt, mi: mi, namedExports: make(map[string]sobek.Value)}, nil
 }
 
 func (gm *goModule) Evaluate(_ *sobek.Runtime) *sobek.Promise { panic("this shouldn't happen") }
@@ -68,6 +68,7 @@ type goModuleInstance struct {
 	mi            Instance
 	rt            *sobek.Runtime
 	defaultExport sobek.Value
+	namedExports  map[string]sobek.Value
 }
 
 func (gmi *goModuleInstance) ExecuteModule(_ *sobek.Runtime, _, _ func(any) error) (sobek.CyclicModuleInstance, error) {
@@ -80,9 +81,16 @@ func (gmi *goModuleInstance) GetBindingValue(name string) (v sobek.Value) {
 		return gmi.getDefaultExport()
 	}
 
+	// This is called each time a script uses an imported name, so the exports are only built once.
+	if v, ok := gmi.namedExports[name]; ok {
+		return v
+	}
+
 	exports := gmi.mi.Exports()
 	if exports.Named != nil {
-		return gmi.rt.ToValue(exports.Named[name])
+		v = gmi.rt.ToValue(exports.Named[name])
+		gmi.namedExports[name] = v
+		return v
 	}
 	return gmi.getDefaultExport().ToObject(gmi.rt).Get(name)
 }
