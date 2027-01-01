@@ -28,6 +28,8 @@ var Enable = cdp.Command[cdp.Empty, cdp.Empty]{Method: CommandEnable}
 type GetPartialAXTreeParams struct {
 	NodeID         cdp.NodeID             `json:"nodeId,omitempty,omitzero"`         // Identifier of the node to get the partial accessibility tree for.
 	BackendNodeID  cdp.BackendNodeID      `json:"backendNodeId,omitempty,omitzero"`  // Identifier of the backend node to get the partial accessibility tree for.
+	AxNodeID       NodeID                 `json:"axNodeId,omitempty,omitzero"`       // Identifier of the AXNode to get the partial accessibility tree for. Requires Accessibility.enable.
+	FrameID        cdp.FrameID            `json:"frameId,omitempty,omitzero"`        // The frame in whose document the AXNode for axNodeId resides. If omitted, the root frame is used. Only used with axNodeId.
 	ObjectID       runtime.RemoteObjectID `json:"objectId,omitempty,omitzero"`       // JavaScript object id of the node wrapper to get the partial accessibility tree for.
 	FetchRelatives *bool                  `json:"fetchRelatives,omitempty,omitzero"` // Whether to fetch this node's ancestors, siblings and children. Defaults to true.
 }
@@ -35,11 +37,11 @@ type GetPartialAXTreeParams struct {
 // GetPartialAXTreeResult is the result of the command
 // Accessibility.getPartialAXTree.
 type GetPartialAXTreeResult struct {
-	Nodes []*Node `json:"nodes,omitempty,omitzero"` // The Accessibility.AXNode for this DOM node, if it exists, plus its ancestors, siblings and children, if requested.
+	Nodes []*Node `json:"nodes,omitempty,omitzero"` // The Accessibility.AXNode for either the AXNode or DOM node, if it exists, plus its ancestors, siblings and children, if requested.
 }
 
 // GetPartialAXTree fetches the accessibility node and partial accessibility
-// tree for this DOM node, if it exists.
+// tree for either the AXNode or DOM node, if it exists.
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Accessibility#method-getPartialAXTree
 var GetPartialAXTree = cdp.Command[GetPartialAXTreeParams, GetPartialAXTreeResult]{Method: CommandGetPartialAXTree}

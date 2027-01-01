@@ -39,7 +39,7 @@ type GetHighlightObjectForTestParams struct {
 // GetHighlightObjectForTestResult is the result of the command
 // Overlay.getHighlightObjectForTest.
 type GetHighlightObjectForTestResult struct {
-	Highlight jsonv2.Value `json:"highlight,omitempty,omitzero"`
+	Highlight jsonv2.Value `json:"highlight,omitzero"`
 }
 
 // GetHighlightObjectForTest for testing.
@@ -56,7 +56,7 @@ type GetGridHighlightObjectsForTestParams struct {
 // GetGridHighlightObjectsForTestResult is the result of the command
 // Overlay.getGridHighlightObjectsForTest.
 type GetGridHighlightObjectsForTestResult struct {
-	Highlights jsonv2.Value `json:"highlights,omitempty,omitzero"`
+	Highlights jsonv2.Value `json:"highlights,omitzero"`
 }
 
 // GetGridHighlightObjectsForTest for Persistent Grid testing.
@@ -73,7 +73,7 @@ type GetSourceOrderHighlightObjectForTestParams struct {
 // GetSourceOrderHighlightObjectForTestResult is the result of the command
 // Overlay.getSourceOrderHighlightObjectForTest.
 type GetSourceOrderHighlightObjectForTestResult struct {
-	Highlight jsonv2.Value `json:"highlight,omitempty,omitzero"`
+	Highlight jsonv2.Value `json:"highlight,omitzero"`
 }
 
 // GetSourceOrderHighlightObjectForTest for Source Order Viewer testing.

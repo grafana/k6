@@ -89,7 +89,9 @@ func (t EntryCategory) String() string {
 
 // EntryCategory values.
 const (
-	EntryCategoryCors EntryCategory = "cors"
+	EntryCategoryCors     EntryCategory = "cors"
+	EntryCategoryFetch4xx EntryCategory = "fetch-4xx"
+	EntryCategoryXhr4xx   EntryCategory = "xhr-4xx"
 )
 
 // ViolationSettingName violation type.

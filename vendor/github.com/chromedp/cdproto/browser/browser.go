@@ -110,13 +110,15 @@ var GetBrowserCommandLine = cdp.Command[cdp.Empty, GetBrowserCommandLineResult]{
 // AddMockCameraParams are the parameters of the command
 // Browser.addMockCamera.
 type AddMockCameraParams struct {
-	DeviceID string `json:"deviceId"` // Required non-empty identifier for the mock camera within the current DevTools session. Different sessions can use the same identifier without replacing each other's cameras. This is not the MediaDeviceInfo.deviceId exposed to the page.
+	DeviceID string `json:"deviceId"` // Required non-empty identifier for the mock camera within the current DevTools session. Different sessions can use the same identifier without replacing each other's cameras. This is not the MediaDeviceInfo.deviceId exposed to the page. An identifier that is already registered or being registered in this session is rejected. The existing camera or registration attempt is left unchanged, including any active streams.
 }
 
-// AddMockCamera adds or updates a mock camera in the shared video capture
-// device list for test automation. The mock camera is not scoped to a
-// particular page or frame and is removed when the DevTools session that
-// created it disconnects.
+// AddMockCamera adds a mock camera in the shared video capture device list
+// for test automation. The mock camera is not scoped to a particular page or
+// frame and is removed when the DevTools session that created it disconnects.
+// Returns success after the video capture service confirms registration. Does
+// not wait for device-list updates or devicechange events in pages.
+// Registration failures are reported as errors.
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Browser#method-addMockCamera
 var AddMockCamera = cdp.Command[AddMockCameraParams, cdp.Empty]{Method: CommandAddMockCamera}
@@ -206,8 +208,8 @@ var SetWindowBounds = cdp.Command[SetWindowBoundsParams, cdp.Empty]{Method: Comm
 // Browser.setContentsSize.
 type SetContentsSizeParams struct {
 	WindowID WindowID `json:"windowId"`                  // Browser window id.
-	Width    int64    `json:"width,omitempty,omitzero"`  // The window contents width in DIP. Assumes current width if omitted. Must be specified if 'height' is omitted.
-	Height   int64    `json:"height,omitempty,omitzero"` // The window contents height in DIP. Assumes current height if omitted. Must be specified if 'width' is omitted.
+	Width    int64    `json:"width,omitempty,omitzero"`  // The window contents width in DIP. Assumes current width if omitted. Must be specified if 'height' is omitted. Must be between 1 and 131072, and width * height must not exceed 268435456.
+	Height   int64    `json:"height,omitempty,omitzero"` // The window contents height in DIP. Assumes current height if omitted. Must be specified if 'width' is omitted. Must be between 1 and 131072, and width * height must not exceed 268435456.
 }
 
 // SetContentsSize set size of the browser contents resizing browser window
@@ -237,19 +239,6 @@ type ExecuteBrowserCommandParams struct {
 //
 // See: https://chromedevtools.github.io/devtools-protocol/tot/Browser#method-executeBrowserCommand
 var ExecuteBrowserCommand = cdp.Command[ExecuteBrowserCommandParams, cdp.Empty]{Method: CommandExecuteBrowserCommand}
-
-// AddPrivacySandboxEnrollmentOverrideParams are the parameters of the
-// command Browser.addPrivacySandboxEnrollmentOverride.
-type AddPrivacySandboxEnrollmentOverrideParams struct {
-	URL string `json:"url"`
-}
-
-// AddPrivacySandboxEnrollmentOverride allows a site to use privacy sandbox
-// features that require enrollment without the site actually being enrolled.
-// Only supported on page targets.
-//
-// See: https://chromedevtools.github.io/devtools-protocol/tot/Browser#method-addPrivacySandboxEnrollmentOverride
-var AddPrivacySandboxEnrollmentOverride = cdp.Command[AddPrivacySandboxEnrollmentOverrideParams, cdp.Empty]{Method: CommandAddPrivacySandboxEnrollmentOverride}
 
 // GetGlobalPrivacyControlResult is the result of the command
 // Browser.getGlobalPrivacyControl.
@@ -295,25 +284,24 @@ var DownloadProgress = cdp.Event[EventDownloadProgress]{Method: "Browser.downloa
 
 // Command names.
 const (
-	CommandSetPermission                       = "Browser.setPermission"
-	CommandResetPermissions                    = "Browser.resetPermissions"
-	CommandSetDownloadBehavior                 = "Browser.setDownloadBehavior"
-	CommandCancelDownload                      = "Browser.cancelDownload"
-	CommandClose                               = "Browser.close"
-	CommandCrash                               = "Browser.crash"
-	CommandCrashGPUProcess                     = "Browser.crashGpuProcess"
-	CommandGetVersion                          = "Browser.getVersion"
-	CommandGetBrowserCommandLine               = "Browser.getBrowserCommandLine"
-	CommandAddMockCamera                       = "Browser.addMockCamera"
-	CommandGetHistograms                       = "Browser.getHistograms"
-	CommandGetHistogram                        = "Browser.getHistogram"
-	CommandGetWindowBounds                     = "Browser.getWindowBounds"
-	CommandGetWindowForTarget                  = "Browser.getWindowForTarget"
-	CommandSetWindowBounds                     = "Browser.setWindowBounds"
-	CommandSetContentsSize                     = "Browser.setContentsSize"
-	CommandSetDockTile                         = "Browser.setDockTile"
-	CommandExecuteBrowserCommand               = "Browser.executeBrowserCommand"
-	CommandAddPrivacySandboxEnrollmentOverride = "Browser.addPrivacySandboxEnrollmentOverride"
-	CommandGetGlobalPrivacyControl             = "Browser.getGlobalPrivacyControl"
-	CommandSetGlobalPrivacyControl             = "Browser.setGlobalPrivacyControl"
+	CommandSetPermission           = "Browser.setPermission"
+	CommandResetPermissions        = "Browser.resetPermissions"
+	CommandSetDownloadBehavior     = "Browser.setDownloadBehavior"
+	CommandCancelDownload          = "Browser.cancelDownload"
+	CommandClose                   = "Browser.close"
+	CommandCrash                   = "Browser.crash"
+	CommandCrashGPUProcess         = "Browser.crashGpuProcess"
+	CommandGetVersion              = "Browser.getVersion"
+	CommandGetBrowserCommandLine   = "Browser.getBrowserCommandLine"
+	CommandAddMockCamera           = "Browser.addMockCamera"
+	CommandGetHistograms           = "Browser.getHistograms"
+	CommandGetHistogram            = "Browser.getHistogram"
+	CommandGetWindowBounds         = "Browser.getWindowBounds"
+	CommandGetWindowForTarget      = "Browser.getWindowForTarget"
+	CommandSetWindowBounds         = "Browser.setWindowBounds"
+	CommandSetContentsSize         = "Browser.setContentsSize"
+	CommandSetDockTile             = "Browser.setDockTile"
+	CommandExecuteBrowserCommand   = "Browser.executeBrowserCommand"
+	CommandGetGlobalPrivacyControl = "Browser.getGlobalPrivacyControl"
+	CommandSetGlobalPrivacyControl = "Browser.setGlobalPrivacyControl"
 )
