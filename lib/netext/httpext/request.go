@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,7 @@ type ParsedHTTPRequest struct {
 	Redirects        null.Int
 	ActiveJar        *cookiejar.Jar
 	Cookies          map[string]*HTTPRequestCookie
+	CookieHeader     string // the Cookie header from the script, without Cookies and the jar
 	TagsAndMeta      metrics.TagsAndMeta
 }
 
@@ -254,6 +256,7 @@ func MakeRequest(
 		Headers: make(map[string]string),
 		Cookies: make(map[string][]*HTTPCookie),
 	}
+	cookieHeader := preq.CookieHeader
 	client := http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -263,8 +266,14 @@ func MakeRequest(
 			if preq.ActiveJar != nil {
 				if respCookies := req.Response.Cookies(); len(respCookies) > 0 {
 					preq.ActiveJar.SetCookies(via[len(via)-1].URL, respCookies)
+					cookieHeader = withoutCookies(cookieHeader, respCookies)
 				}
+				// net/http leaves the header out when the redirect goes to another domain.
+				sendCookieHeader := cookieHeader != "" && req.Header.Get("Cookie") != ""
 				req.Header.Del("Cookie")
+				if sendCookieHeader {
+					req.Header.Set("Cookie", cookieHeader) //nolint:gosec // only if net/http kept it for this domain
+				}
 				SetRequestCookies(req, preq.ActiveJar, preq.Cookies)
 			}
 
@@ -361,6 +370,16 @@ func MakeRequest(
 	}
 
 	return resp, nil
+}
+
+// withoutCookies removes the cookies a redirect has set from a Cookie header. Their new values come
+// from the jar, and net/http does the same when it follows redirects with a jar of its own.
+func withoutCookies(header string, set []*http.Cookie) string {
+	pairs := slices.DeleteFunc(strings.Split(header, ";"), func(pair string) bool {
+		name, _, _ := strings.Cut(strings.TrimSpace(pair), "=")
+		return slices.ContainsFunc(set, func(c *http.Cookie) bool { return c.Name == name })
+	})
+	return strings.TrimSpace(strings.Join(pairs, ";"))
 }
 
 // SetRequestCookies sets the cookies of the requests getting those cookies both from the jar and

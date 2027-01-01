@@ -423,6 +423,7 @@ func (c *Client) parseRequest(
 	}
 
 	if result.ActiveJar != nil {
+		result.CookieHeader = result.Req.Header.Get("Cookie")
 		httpext.SetRequestCookies(result.Req, result.ActiveJar, result.Cookies)
 	}
 
