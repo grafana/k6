@@ -731,8 +731,8 @@ func TestThresholdsFailed(t *testing.T) {
 				},
 			},
 			thresholds: {
-				'iterations': ['count == 3'],
-				'iterations{scenario:sc1}': ['count == 2'],
+				'iterations': ['count == 3', 'count!=4'],
+				'iterations{scenario:sc1}': ['count != 1'],
 				'iterations{scenario:sc2}': ['count == 1'],
 				'iterations{scenario:sc3}': ['count == 0'],
 			},
@@ -753,8 +753,9 @@ func TestThresholdsFailed(t *testing.T) {
 	stdout := ts.Stdout.String()
 	t.Log(stdout)
 	assert.Contains(t, stdout, "    iterations\n    ✓ 'count == 3' count=3")
-	assert.Contains(t, stdout, "      {scenario:sc1}\n      ✗ 'count == 2' count=1")
-	assert.Contains(t, stdout, "      ✗ 'count == 2' count=1")
+	assert.Contains(t, stdout, "✓ 'count!=4' count=3")
+	assert.Contains(t, stdout, "      {scenario:sc1}\n      ✗ 'count != 1' count=1")
+	assert.Contains(t, stdout, "      ✗ 'count != 1' count=1")
 	assert.Contains(t, stdout, "      {scenario:sc2}\n      ✗ 'count == 1' count=2")
 }
 
