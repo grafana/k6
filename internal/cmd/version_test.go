@@ -197,6 +197,8 @@ func TestVersionDetailsWithExtensions(t *testing.T) {
 					Version: "v0.4.0",
 					Type:    ext.OutputExtension,
 				},
+				{Name: "serve", Path: "github.com/grafana/xk6-dashboard", Version: "v0.4.0", Type: ext.SubcommandExtension},
+				{Name: "vault", Path: "github.com/grafana/xk6-dashboard", Version: "v0.4.0", Type: ext.SecretSourceExtension},
 			},
 			expected: func(t *testing.T, details map[string]any) {
 				require.Contains(t, details, "extensions")
@@ -209,6 +211,8 @@ func TestVersionDetailsWithExtensions(t *testing.T) {
 				require.Equal(t, "v0.4.0", extMap["version"])
 				require.Equal(t, []any{"k6/x/dashboard"}, extMap["imports"])
 				require.Equal(t, []any{"dashboard"}, extMap["outputs"])
+				require.Equal(t, []any{"serve"}, extMap["subcommands"])
+				require.Equal(t, []any{"vault"}, extMap["secret_sources"])
 			},
 		},
 		{

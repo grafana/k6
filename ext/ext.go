@@ -105,17 +105,16 @@ func GetAll() []*Extension {
 	mx.RLock()
 	defer mx.RUnlock()
 
-	js, out, subcommand := extensions[JSExtension], extensions[OutputExtension], extensions[SubcommandExtension]
-	result := make([]*Extension, 0, len(js)+len(out)+len(subcommand))
-
-	for _, e := range js {
-		result = append(result, e)
-	}
-	for _, e := range out {
-		result = append(result, e)
-	}
-	for _, e := range subcommand {
-		result = append(result, e)
+	var result []*Extension
+	for _, group := range extensions {
+		for _, e := range group {
+			// Built-in secret sources use the same registry as external sources.
+			if e.Type == SecretSourceExtension && (e.Path == "go.k6.io/k6/v2" ||
+				strings.HasPrefix(e.Path, "go.k6.io/k6/v2/internal/secretsource/")) {
+				continue
+			}
+			result = append(result, e)
+		}
 	}
 
 	sort.Slice(result, func(i, j int) bool {
