@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -220,6 +221,26 @@ func TestTrendSink(t *testing.T) {
 			assert.InDelta(t, 99.1, sink.P(0.99), tolerance)
 			assert.InDelta(t, 100.0, sink.P(1.0), tolerance)
 			assert.Equal(t, true, sink.sorted)
+		})
+		t.Run("values added between calls", func(t *testing.T) {
+			t.Parallel()
+
+			sink := NewTrendSink()
+			var all []float64
+			for _, batch := range [][]float64{
+				{50, 10, 30},
+				{20, 60, 30},        // in between, above and equal
+				{5},                 // below
+				{70, 80},            // only above
+				{1, 90, 40, 30, 55}, // more than one on each side
+			} {
+				for _, v := range batch {
+					sink.Add(Sample{TimeSeries: TimeSeries{Metric: &Metric{}}, Value: v})
+				}
+				all = append(all, batch...)
+				sink.P(0.5)
+				assert.Equal(t, slices.Sorted(slices.Values(all)), sink.values)
+			}
 		})
 	})
 	t.Run("format", func(t *testing.T) {

@@ -1,9 +1,10 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -111,8 +112,9 @@ func NewTrendSink() *TrendSink {
 
 // TrendSink is a sink for a Trend
 type TrendSink struct {
-	values []float64
-	sorted bool
+	values    []float64
+	sorted    bool
+	sortedLen int // how many of the values were sorted by the last P call
 
 	count    uint64
 	min, max float64
@@ -150,8 +152,7 @@ func (t *TrendSink) P(pct float64) float64 {
 		return t.values[0]
 	default:
 		if !t.sorted {
-			sort.Float64s(t.values)
-			t.sorted = true
+			t.sort()
 		}
 
 		// If percentile falls on a value in Values slice, we return that value.
@@ -163,6 +164,26 @@ func (t *TrendSink) P(pct float64) float64 {
 		f := i - math.Floor(i)
 		return j + (k-j)*f
 	}
+}
+
+// sort sorts the values added since the last call and merges them with the older ones. Thresholds
+// need the percentiles every 2 seconds, and sorting all values each time gets slow in long tests.
+func (t *TrendSink) sort() {
+	slices.Sort(t.values[t.sortedLen:])
+	if t.sortedLen > 0 {
+		added := slices.Clone(t.values[t.sortedLen:])
+		for i, j := t.sortedLen-1, len(added)-1; j >= 0; {
+			if i >= 0 && cmp.Less(added[j], t.values[i]) {
+				t.values[i+j+1] = t.values[i]
+				i--
+			} else {
+				t.values[i+j+1] = added[j]
+				j--
+			}
+		}
+	}
+	t.sortedLen = len(t.values)
+	t.sorted = true
 }
 
 // Min returns the minimum value.
