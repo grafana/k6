@@ -605,3 +605,35 @@ func TestCSVOutputGzipStopReturnsErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestCSVOutputStopReturnsFlushError(t *testing.T) {
+	t.Parallel()
+
+	file := &gzipErrorFile{}
+	out, err := New(output.Params{
+		Logger:         testutils.NewLogger(t),
+		FS:             gzipErrorFS{Fs: fsext.NewMemMapFs(), file: file},
+		ConfigArgument: "results.csv",
+		Environment:    map[string]string{"K6_CSV_SAVE_INTERVAL": "1h"},
+		ScriptOptions:  lib.Options{SystemTags: metrics.NewSystemTagSet(metrics.TagCheck)},
+	})
+	require.NoError(t, err)
+	require.NoError(t, out.Start())
+
+	// Let the header succeed, then fail the final batch and the file close independently.
+	file.writeErr = io.ErrShortWrite
+	file.closeErr = errors.New("file close failed")
+	registry := metrics.NewRegistry()
+	out.AddMetricSamples([]metrics.SampleContainer{metrics.Sample{
+		TimeSeries: metrics.TimeSeries{
+			Metric: registry.MustNewMetric("requests", metrics.Counter),
+			Tags:   registry.RootTagSet(),
+		},
+		Value: 1,
+	}})
+
+	err = out.Stop()
+	assert.ErrorIs(t, err, file.writeErr)
+	assert.ErrorIs(t, err, file.closeErr)
+	assert.True(t, file.closed)
+}

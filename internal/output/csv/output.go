@@ -181,7 +181,7 @@ func (o *Output) Stop() error {
 	o.logger.Debug("Stopping...")
 	defer o.logger.Debug("Stopped!")
 	o.periodicFlusher.Stop()
-	return o.closeFn()
+	return errors.Join(o.csvWriter.Error(), o.closeFn())
 }
 
 // flushMetrics Writes samples to the csv file
