@@ -350,11 +350,11 @@ func parseEnvs(env map[string]string) (Config, error) {
 
 	if headers, headersDefined := env["K6_PROMETHEUS_RW_HTTP_HEADERS"]; headersDefined {
 		for kvPair := range strings.SplitSeq(headers, ",") {
-			header := strings.Split(kvPair, ":")
-			if len(header) != 2 {
+			key, value, ok := strings.Cut(kvPair, ":")
+			if !ok {
 				return c, fmt.Errorf("the provided header (%s) does not respect the expected format <header key>:<value>", kvPair)
 			}
-			c.Headers[header[0]] = header[1]
+			c.Headers[key] = value
 		}
 	}
 
