@@ -996,7 +996,7 @@ function renderMetricValueForThresholds(
 	formatter,
 ) {
 	const {trendStats, trendCols, trendKeys, nonTrendValues, nonTrendExtras} = info;
-	const thresholdAgg = threshold.source.split(/[=><]/)[0].trim();
+	const thresholdAgg = threshold.source.split(/[!=><]/)[0].trim();
 
 	let value;
 	switch (metric.type) {
