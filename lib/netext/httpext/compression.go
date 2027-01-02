@@ -147,7 +147,10 @@ func readResponseBody(
 		// this also prevents trying to read
 		return nil, nil //nolint:nilnil
 	}
-	contentEncodings := strings.Split(resp.Header.Get("Content-Encoding"), ",")
+	var contentEncodings []string
+	if hasContent(resp) {
+		contentEncodings = strings.Split(resp.Header.Get("Content-Encoding"), ",")
+	}
 	// Transparently decompress the body if it's has a content-encoding we
 	// support. If not, simply return it as it is.
 	for _, contentEncoding := range slices.Backward(contentEncodings) {
@@ -192,6 +195,17 @@ func readResponseBody(
 	}
 
 	return result, respErr
+}
+
+// hasContent reports whether there could be anything to decompress in the response
+// body. A response to a HEAD request never has content, but its Content-Encoding and
+// Content-Length headers can describe what a GET request would have received.
+// https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2
+func hasContent(resp *http.Response) bool {
+	if resp.Request != nil && resp.Request.Method == http.MethodHead {
+		return false
+	}
+	return resp.ContentLength != 0
 }
 
 func pickDecoder(compression CompressionType, rc *readCloser) (io.Reader, error) {

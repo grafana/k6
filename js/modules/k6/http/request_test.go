@@ -2754,3 +2754,56 @@ func TestGzipped204Response(t *testing.T) {
 			`))
 	assert.NoError(t, err)
 }
+
+func TestCompressedResponseWithoutContent(t *testing.T) {
+	t.Parallel()
+	ts := newTestCase(t)
+	tb := ts.tb
+	rt := ts.runtime.VU.Runtime()
+	state := ts.runtime.VU.State()
+	state.Options.Throw = null.BoolFrom(true)
+
+	// net/http doesn't send the body for HEAD requests, but it keeps the headers
+	// describing the response that the same GET request would have received.
+	tb.Mux.HandleFunc("/compressed", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", r.URL.Query().Get("encoding"))
+		_, err := w.Write([]byte("the compressed body"))
+		assert.NoError(t, err)
+	}))
+	tb.Mux.HandleFunc("/compressed-empty", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", r.URL.Query().Get("encoding"))
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, baseURL := range []string{"HTTPBIN_URL", "HTTP2BIN_URL"} {
+		for _, encoding := range []string{"gzip", "deflate", "br", "zstd", "gzip, br"} {
+			for _, req := range []struct{ method, path string }{
+				{http.MethodHead, "/compressed"},
+				{http.MethodGet, "/compressed-empty"},
+			} {
+				// The subtests share one JS runtime, so they can't run in parallel.
+				t.Run(fmt.Sprintf("%s/%s/%s", baseURL, req.method, encoding), func(t *testing.T) {
+					_, err := rt.RunString(tb.Replacer.Replace(fmt.Sprintf(`
+						["text", "binary", "none"].forEach(function (responseType) {
+							var res = http.request(%q, %q, null, { responseType: responseType });
+							if (res.status !== 200) {
+								throw new Error(responseType + ": unexpected status code: " + res.status);
+							}
+							if (res.error_code !== 0) {
+								throw new Error(responseType + ": unexpected error: " + res.error);
+							}
+							if (responseType === "text" && res.body !== "") {
+								throw new Error("unexpected text body: " + JSON.stringify(res.body));
+							}
+							if (responseType === "binary" && res.body.byteLength !== 0) {
+								throw new Error("unexpected binary body length: " + res.body.byteLength);
+							}
+						});
+					`, req.method, baseURL+req.path+"?encoding="+url.QueryEscape(encoding))))
+					assert.NoError(t, err)
+				})
+			}
+		}
+	}
+}
